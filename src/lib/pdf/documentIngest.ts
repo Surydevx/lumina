@@ -1,0 +1,223 @@
+import { getLuminaDb } from '@/lib/db/dexie';
+import { scheduleSyncFlush } from '@/lib/db/syncEngine';
+import { registerOptimisticBlobUrl } from '@/lib/pdf/blobUrlCache';
+import { generatePdfPage1Thumbnail } from '@/lib/pdf/thumbnailGenerator';
+import type { DocumentRecord, ReadingStateRecord } from '@/types/domain';
+
+const inFlightDemoThumbnails = new Set<string>();
+
+function cleanTitleFromFilename(fileName: string): string {
+  return (
+    fileName
+      .replace(/\.pdf$/i, '')
+      .replace(/[_-]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim() || 'Untitled Study PDF'
+  );
+}
+
+/**
+ * Ingests a user-selected or dropped PDF file locally first (0ms library appearance),
+ * generates a page-1 WebP thumbnail, persists to Dexie, and queues background R2 + Supabase sync.
+ */
+export async function ingestUploadedPdfFile(params: {
+  file: File;
+  userId: string;
+  tags?: string[];
+}): Promise<DocumentRecord> {
+  const { file, userId, tags = [] } = params;
+
+  const isPdf =
+    file.type === 'application/pdf' ||
+    file.name.toLowerCase().endsWith('.pdf');
+  if (!isPdf) {
+    throw new Error(`"${file.name}" is not a PDF document.`);
+  }
+
+  const buffer = await file.arrayBuffer();
+  const pdfBytes = new Uint8Array(buffer);
+  const { pageCount, thumbnailBlob } = await generatePdfPage1Thumbnail(pdfBytes);
+
+  const documentId = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const pdfBlobKey = `blob:pdf:${documentId}`;
+  const thumbBlobKey = thumbnailBlob ? `blob:thumb:${documentId}` : null;
+  const r2Key = `${userId}/${documentId}/source.pdf`;
+  const thumbnailR2Key = thumbnailBlob
+    ? `${userId}/${documentId}/thumb.webp`
+    : null;
+
+  if (thumbnailBlob && thumbBlobKey) {
+    registerOptimisticBlobUrl(thumbBlobKey, thumbnailBlob);
+  }
+
+  const docRecord: DocumentRecord = {
+    id: documentId,
+    userId,
+    title: cleanTitleFromFilename(file.name),
+    fileName: file.name,
+    fileSize: pdfBytes.byteLength,
+    pageCount,
+    r2Key,
+    thumbnailR2Key,
+    localPdfBlobKey: pdfBlobKey,
+    localThumbnailBlobKey: thumbBlobKey,
+    tags,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const initialReadingState: ReadingStateRecord = {
+    id: crypto.randomUUID(),
+    documentId,
+    userId,
+    currentPage: 1,
+    scrollRatio: 0,
+    zoomLevel: 1.0,
+    themeMode: 'dark',
+    updatedAt: now,
+  };
+
+  const db = getLuminaDb();
+  await db.transaction(
+    'rw',
+    db.documents,
+    db.readingStates,
+    db.localBlobs,
+    db.syncQueue,
+    async () => {
+      await db.localBlobs.put({
+        key: pdfBlobKey,
+        documentId,
+        kind: 'pdf',
+        mimeType: 'application/pdf',
+        blob: new Blob([new Uint8Array(pdfBytes)], { type: 'application/pdf' }),
+        uploadedToR2: false,
+        r2Key,
+        createdAt: now,
+      });
+
+      if (thumbnailBlob && thumbBlobKey && thumbnailR2Key) {
+        await db.localBlobs.put({
+          key: thumbBlobKey,
+          documentId,
+          kind: 'thumbnail',
+          mimeType: thumbnailBlob.type || 'image/webp',
+          blob: thumbnailBlob,
+          uploadedToR2: false,
+          r2Key: thumbnailR2Key,
+          createdAt: now,
+        });
+      }
+
+      await db.documents.put(docRecord);
+      await db.readingStates.put(initialReadingState);
+
+      await db.syncQueue.add({
+        entityType: 'blob',
+        entityId: pdfBlobKey,
+        documentId,
+        operation: 'upload_blob',
+        payload: {
+          localBlobKey: pdfBlobKey,
+          r2Key,
+          kind: 'pdf',
+          mimeType: 'application/pdf',
+        },
+        retryCount: 0,
+        createdAt: now,
+      });
+
+      if (thumbBlobKey && thumbnailR2Key) {
+        await db.syncQueue.add({
+          entityType: 'blob',
+          entityId: thumbBlobKey,
+          documentId,
+          operation: 'upload_blob',
+          payload: {
+            localBlobKey: thumbBlobKey,
+            r2Key: thumbnailR2Key,
+            kind: 'thumbnail',
+            mimeType: thumbnailBlob?.type || 'image/webp',
+          },
+          retryCount: 0,
+          createdAt: now,
+        });
+      }
+
+      await db.syncQueue.add({
+        entityType: 'document',
+        entityId: documentId,
+        documentId,
+        operation: 'upsert',
+        payload: docRecord as unknown as Record<string, unknown>,
+        retryCount: 0,
+        createdAt: now,
+      });
+
+      await db.syncQueue.add({
+        entityType: 'reading_state',
+        entityId: initialReadingState.id,
+        documentId,
+        operation: 'upsert',
+        payload: initialReadingState as unknown as Record<string, unknown>,
+        retryCount: 0,
+        createdAt: now,
+      });
+    },
+  );
+
+  scheduleSyncFlush();
+  return docRecord;
+}
+
+/**
+ * Lazily generates and caches a page-1 WebP thumbnail for seeded/imported
+ * local PDFs that do not have a thumbnail blob yet.
+ */
+export async function ensureLocalThumbnailGenerated(
+  doc: DocumentRecord,
+): Promise<string | null> {
+  if (doc.localThumbnailBlobKey || !doc.localPdfBlobKey) {
+    return doc.localThumbnailBlobKey;
+  }
+  if (inFlightDemoThumbnails.has(doc.id)) {
+    return null;
+  }
+
+  inFlightDemoThumbnails.add(doc.id);
+  try {
+    const db = getLuminaDb();
+    const pdfBlobRec = await db.localBlobs.get(doc.localPdfBlobKey);
+    if (!pdfBlobRec) return null;
+
+    const bytes = new Uint8Array(await pdfBlobRec.blob.arrayBuffer());
+    const { thumbnailBlob } = await generatePdfPage1Thumbnail(bytes);
+    if (!thumbnailBlob) return null;
+
+    const thumbKey = `blob:thumb:${doc.id}`;
+    registerOptimisticBlobUrl(thumbKey, thumbnailBlob);
+
+    await db.transaction('rw', db.localBlobs, db.documents, async () => {
+      await db.localBlobs.put({
+        key: thumbKey,
+        documentId: doc.id,
+        kind: 'thumbnail',
+        mimeType: thumbnailBlob.type || 'image/webp',
+        blob: thumbnailBlob,
+        uploadedToR2: false,
+        r2Key: doc.thumbnailR2Key,
+        createdAt: new Date().toISOString(),
+      });
+      await db.documents.update(doc.id, {
+        localThumbnailBlobKey: thumbKey,
+      });
+    });
+
+    return thumbKey;
+  } catch {
+    return null;
+  } finally {
+    inFlightDemoThumbnails.delete(doc.id);
+  }
+}

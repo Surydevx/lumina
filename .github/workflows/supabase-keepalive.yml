@@ -1,0 +1,32 @@
+name: Supabase Free-Tier Keepalive
+
+on:
+  schedule:
+    # Run every 5 days at 08:00 UTC to prevent free-tier auto-pause
+    - cron: '0 8 */5 * *'
+  workflow_dispatch:
+
+jobs:
+  ping-supabase:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Supabase REST Endpoint
+        env:
+          SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.NEXT_PUBLIC_SUPABASE_ANON_KEY }}
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_ANON_KEY" ]; then
+            echo "Supabase secrets not configured; skipping keepalive ping."
+            exit 0
+          fi
+
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            -H "apikey: ${SUPABASE_ANON_KEY}" \
+            -H "Authorization: Bearer ${SUPABASE_ANON_KEY}" \
+            "${SUPABASE_URL}/rest/v1/documents?select=id&limit=1")
+
+          echo "Supabase keepalive HTTP status: ${STATUS}"
+          if [ "$STATUS" -ge 500 ]; then
+            echo "Supabase returned server error: ${STATUS}"
+            exit 1
+          fi

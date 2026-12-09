@@ -1,0 +1,336 @@
+'use client';
+
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+} from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
+import type { PDFDocumentProxy } from 'pdfjs-dist/types/src/display/api';
+import {
+  computePageMetrics,
+  PDF_PAGE_GAP_PX,
+  PDF_VIRTUAL_OVERSCAN,
+  type PageNativeSize,
+} from '@/lib/pdf/pdfWorker';
+import { PdfPageCanvas } from '@/components/reader/PdfPageCanvas';
+import type { NormalizedPoint, ReaderTool, ThemeMode } from '@/types/domain';
+
+export interface VirtualPdfViewportHandle {
+  scrollToPage: (pageNumber: number) => void;
+  scrollToRatio: (ratio: number) => void;
+  getScrollRatio: () => number;
+}
+
+interface VirtualPdfViewportProps {
+  documentId: string;
+  userId: string;
+  pdfDoc: PDFDocumentProxy;
+  defaultPageSize: PageNativeSize;
+  zoomLevel: number;
+  themeMode: ThemeMode;
+  activeTool: ReaderTool;
+  activeHighlightColor: string;
+  activeInkColor: string;
+  activeInkWidth: number;
+  selectedAnnotationId: string | null;
+  initialPage?: number;
+  onSelectAnnotation: (annotationId: string | null) => void;
+  onOpenNoteDrawer: (annotationId: string) => void;
+  onDropImageFile: (
+    pageNumber: number,
+    file: File,
+    pageAspectRatio: number,
+    dropPoint?: NormalizedPoint,
+  ) => void;
+  onHoverPage?: (pageNumber: number, pageAspectRatio: number) => void;
+  onPageChange: (pageNumber: number, scrollRatio: number) => void;
+  onZoomChange: (nextZoom: number) => void;
+  onUserScrollActivity?: () => void;
+}
+
+export const VirtualPdfViewport = forwardRef<
+  VirtualPdfViewportHandle,
+  VirtualPdfViewportProps
+>(function VirtualPdfViewport(
+  {
+    documentId,
+    userId,
+    pdfDoc,
+    defaultPageSize,
+    zoomLevel,
+    themeMode,
+    activeTool,
+    activeHighlightColor,
+    activeInkColor,
+    activeInkWidth,
+    selectedAnnotationId,
+    initialPage = 1,
+    onSelectAnnotation,
+    onOpenNoteDrawer,
+    onDropImageFile,
+    onHoverPage,
+    onPageChange,
+    onZoomChange,
+    onUserScrollActivity,
+  },
+  ref,
+) {
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const [viewportWidth, setViewportWidth] = useState<number>(960);
+
+  const pageSizesRef = useRef(new Map<number, PageNativeSize>());
+  const [, setSizeRevision] = useState(0);
+
+  const prevZoomRef = useRef(zoomLevel);
+  const zoomRef = useRef(zoomLevel);
+  const lastDocIdRef = useRef(documentId);
+  const initialScrollAppliedRef = useRef(false);
+
+  useEffect(() => {
+    zoomRef.current = zoomLevel;
+  }, [zoomLevel]);
+
+  useEffect(() => {
+    if (lastDocIdRef.current !== documentId) {
+      lastDocIdRef.current = documentId;
+      pageSizesRef.current.clear();
+      initialScrollAppliedRef.current = false;
+    }
+  }, [documentId]);
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+
+    setViewportWidth(el.clientWidth || 960);
+
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      const nextWidth = Math.round(entry.contentRect.width);
+      if (nextWidth > 0) {
+        setViewportWidth((prev) =>
+          Math.abs(prev - nextWidth) > 2 ? nextWidth : prev,
+        );
+      }
+    });
+
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const getMetricsForIndex = useCallback(
+    (index: number) => {
+      const pageNumber = index + 1;
+      const native = pageSizesRef.current.get(pageNumber) ?? defaultPageSize;
+      return computePageMetrics({
+        nativeWidth: native.width,
+        nativeHeight: native.height,
+        viewportWidth,
+        zoomLevel,
+      });
+    },
+    [defaultPageSize, viewportWidth, zoomLevel],
+  );
+
+  const virtualizer = useVirtualizer({
+    count: pdfDoc.numPages,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: (index) => getMetricsForIndex(index).cssHeight + PDF_PAGE_GAP_PX,
+    overscan: PDF_VIRTUAL_OVERSCAN,
+  });
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) {
+      virtualizer.measure();
+      return;
+    }
+
+    const scrollable = Math.max(1, el.scrollHeight - el.clientHeight);
+    const ratioBefore = el.scrollTop / scrollable;
+    const zoomChanged = prevZoomRef.current !== zoomLevel;
+    prevZoomRef.current = zoomLevel;
+
+    virtualizer.measure();
+
+    if (zoomChanged) {
+      const rafId = requestAnimationFrame(() => {
+        const nextScrollable = Math.max(0, el.scrollHeight - el.clientHeight);
+        el.scrollTop = ratioBefore * nextScrollable;
+      });
+      return () => cancelAnimationFrame(rafId);
+    }
+  }, [zoomLevel, viewportWidth, virtualizer]);
+
+  useEffect(() => {
+    if (initialScrollAppliedRef.current) return;
+    if (initialPage > 1 && initialPage <= pdfDoc.numPages) {
+      initialScrollAppliedRef.current = true;
+      const rafId = requestAnimationFrame(() => {
+        virtualizer.scrollToIndex(initialPage - 1, { align: 'start' });
+      });
+      return () => cancelAnimationFrame(rafId);
+    }
+    initialScrollAppliedRef.current = true;
+  }, [documentId, initialPage, pdfDoc.numPages, virtualizer]);
+
+  const handleMeasureNativeSize = useCallback(
+    (pageNumber: number, size: PageNativeSize) => {
+      const existing = pageSizesRef.current.get(pageNumber);
+      if (
+        existing &&
+        Math.abs(existing.width - size.width) < 1 &&
+        Math.abs(existing.height - size.height) < 1
+      ) {
+        return;
+      }
+
+      const differsFromDefault =
+        Math.abs(defaultPageSize.width - size.width) >= 1 ||
+        Math.abs(defaultPageSize.height - size.height) >= 1;
+
+      pageSizesRef.current.set(pageNumber, size);
+      if (differsFromDefault) {
+        setSizeRevision((rev) => rev + 1);
+        virtualizer.measure();
+      }
+    },
+    [defaultPageSize.height, defaultPageSize.width, virtualizer],
+  );
+
+  const handleScroll = useCallback(() => {
+    onUserScrollActivity?.();
+
+    const el = scrollContainerRef.current;
+    if (!el) return;
+
+    const items = virtualizer.getVirtualItems();
+    if (items.length === 0) return;
+
+    const viewportCenter = el.scrollTop + el.clientHeight * 0.42;
+    let closestIndex = items[0].index;
+    let smallestDistance = Infinity;
+
+    for (const item of items) {
+      const itemCenter = item.start + item.size / 2;
+      const dist = Math.abs(itemCenter - viewportCenter);
+      if (dist < smallestDistance) {
+        smallestDistance = dist;
+        closestIndex = item.index;
+      }
+    }
+
+    const scrollable = Math.max(1, el.scrollHeight - el.clientHeight);
+    const ratio = Math.min(1, Math.max(0, el.scrollTop / scrollable));
+    onPageChange(closestIndex + 1, ratio);
+  }, [onPageChange, onUserScrollActivity, virtualizer]);
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+
+    const onWheel = (event: WheelEvent) => {
+      if (!event.ctrlKey && !event.metaKey) return;
+      event.preventDefault();
+      const delta = event.deltaY < 0 ? 0.1 : -0.1;
+      const next = Math.min(
+        3.0,
+        Math.max(0.5, Number((zoomRef.current + delta).toFixed(2))),
+      );
+      zoomRef.current = next;
+      onZoomChange(next);
+    };
+
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [onZoomChange]);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      scrollToPage: (pageNumber: number) => {
+        const clamped = Math.max(1, Math.min(pdfDoc.numPages, pageNumber));
+        virtualizer.scrollToIndex(clamped - 1, { align: 'start' });
+      },
+      scrollToRatio: (ratio: number) => {
+        const el = scrollContainerRef.current;
+        if (!el) return;
+        const clamped = Math.min(1, Math.max(0, ratio));
+        el.scrollTop = clamped * Math.max(0, el.scrollHeight - el.clientHeight);
+      },
+      getScrollRatio: () => {
+        const el = scrollContainerRef.current;
+        if (!el) return 0;
+        const scrollable = Math.max(1, el.scrollHeight - el.clientHeight);
+        return Math.min(1, Math.max(0, el.scrollTop / scrollable));
+      },
+    }),
+    [pdfDoc.numPages, virtualizer],
+  );
+
+  const virtualItems = virtualizer.getVirtualItems();
+
+  return (
+    <div
+      ref={scrollContainerRef}
+      onScroll={handleScroll}
+      onClick={(e) => {
+        if (e.target instanceof Element && !e.target.closest('[data-page-number]')) {
+          onSelectAnnotation(null);
+        }
+      }}
+      data-testid="virtual-pdf-viewport"
+      className="relative h-full w-full flex-1 select-none overflow-auto"
+    >
+      <div
+        className="relative mx-auto w-full pb-28 pt-6"
+        style={{
+          height: `${virtualizer.getTotalSize() + 120}px`,
+        }}
+      >
+        {virtualItems.map((virtualRow) => {
+          const pageNumber = virtualRow.index + 1;
+          const metrics = getMetricsForIndex(virtualRow.index);
+
+          return (
+            <div
+              key={virtualRow.key}
+              data-index={virtualRow.index}
+              className="absolute left-0 top-0 min-w-full w-max px-6"
+              style={{
+                height: `${virtualRow.size}px`,
+                transform: `translateY(${virtualRow.start + 24}px)`,
+              }}
+            >
+              <PdfPageCanvas
+                documentId={documentId}
+                userId={userId}
+                pdfDoc={pdfDoc}
+                pageNumber={pageNumber}
+                cssWidth={metrics.cssWidth}
+                cssHeight={metrics.cssHeight}
+                scale={metrics.scale}
+                themeMode={themeMode}
+                activeTool={activeTool}
+                activeHighlightColor={activeHighlightColor}
+                activeInkColor={activeInkColor}
+                activeInkWidth={activeInkWidth}
+                selectedAnnotationId={selectedAnnotationId}
+                onSelectAnnotation={onSelectAnnotation}
+                onOpenNoteDrawer={onOpenNoteDrawer}
+                onDropImageFile={onDropImageFile}
+                onHoverPage={onHoverPage}
+                onMeasureNativeSize={handleMeasureNativeSize}
+              />
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+});
