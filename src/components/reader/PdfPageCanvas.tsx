@@ -15,6 +15,7 @@ import {
   SelectionPopover,
   type SelectionDraft,
 } from '@/components/reader/SelectionPopover';
+import { useVisualViewportScale } from '@/lib/hooks/useVisualViewportScale';
 import {
   clientPointToNormalized,
   domRectsToNormalized,
@@ -24,9 +25,7 @@ import {
 import {
   DESKTOP_MAX_CANVAS_PIXELS,
   getPdfJs,
-  MAX_RENDER_DPR,
   MOBILE_MAX_CANVAS_PIXELS,
-  MOBILE_MIN_CANVAS_WIDTH_PX,
   type PageNativeSize,
   type PdfJsLib,
 } from '@/lib/pdf/pdfWorker';
@@ -119,6 +118,8 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
   const touchSelectionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
   );
+
+  const visualViewportScale = useVisualViewportScale(isTouchDevice);
 
   const [rendered, setRendered] = useState(false);
   const [isDragOverImage, setIsDragOverImage] = useState(false);
@@ -237,7 +238,7 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
     textInteractionEnabled,
   ]);
 
-  // Hi-DPI Canvas + Priority Staggered Render Pipeline (crisp on phones, fast on A3)
+  // Hi-DPI Canvas + Priority Staggered Render Pipeline (crisp on phones & pinch-zoom, fast on A3)
   useEffect(() => {
     let cancelled = false;
     let activeRenderTask: RenderTask | null = null;
@@ -268,35 +269,40 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
           height: baseViewport.height,
         });
 
-        const viewport = page.getViewport({ scale });
-        const cssW = Math.max(1, Math.floor(viewport.width));
-        const cssH = Math.max(1, Math.floor(viewport.height));
+        const cssViewport = page.getViewport({ scale });
+        const cssW = Math.max(1, Math.round(cssViewport.width));
+        const cssH = Math.max(1, Math.round(cssViewport.height));
 
         const basePixels = cssW * cssH;
         const maxPixels = isTouchDevice
-          ? MOBILE_MAX_CANVAS_PIXELS
+          ? visualViewportScale > 1.15
+            ? 8_500_000
+            : MOBILE_MAX_CANVAS_PIXELS
           : DESKTOP_MAX_CANVAS_PIXELS;
         const budgetDpr = Math.sqrt(maxPixels / basePixels);
-        const deviceDpr = window.devicePixelRatio || 1;
-        // On narrow phones (< 600px), enforce >= 1280px backing width so small PDF text stays razor-sharp
-        const minMobileDpr =
-          cssW < 600 ? MOBILE_MIN_CANVAS_WIDTH_PX / cssW : 1.5;
-        const targetDpr = Math.max(deviceDpr, minMobileDpr);
-        const dpr = Math.max(1, Math.min(targetDpr, MAX_RENDER_DPR, budgetDpr));
+        const hardwareDpr = window.devicePixelRatio || 1;
+
+        // Exact hardware OLED pixel alignment * pinch-zoom factor (zero bilinear fuzz!)
+        const targetDpr = isTouchDevice
+          ? hardwareDpr * visualViewportScale
+          : Math.max(hardwareDpr, 2);
+        const dpr = Math.max(1, Math.min(targetDpr, 4.5, budgetDpr));
+
+        // Rasterize at full physical scale so PDF.js subdivides curves & hints fonts crisply
+        const renderViewport = page.getViewport({ scale: scale * dpr });
 
         const ctx = canvas.getContext('2d', { alpha: false });
         if (!ctx || cancelled) return;
 
-        canvas.width = Math.round(cssW * dpr);
-        canvas.height = Math.round(cssH * dpr);
+        canvas.width = Math.max(1, Math.round(renderViewport.width));
+        canvas.height = Math.max(1, Math.round(renderViewport.height));
         canvas.style.width = `${cssW}px`;
         canvas.style.height = `${cssH}px`;
         ctx.setTransform(1, 0, 0, 1, 0, 0);
 
         activeRenderTask = page.render({
           canvasContext: ctx,
-          viewport,
-          transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
+          viewport: renderViewport,
         });
 
         await activeRenderTask.promise;
@@ -316,17 +322,17 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
               textContainer.style.height = `${cssH}px`;
               textContainer.style.setProperty(
                 '--scale-factor',
-                String(viewport.scale),
+                String(cssViewport.scale),
               );
               textContainer.style.setProperty(
                 '--total-scale-factor',
-                String(viewport.scale),
+                String(cssViewport.scale),
               );
 
               activeTextLayer = new pdfjs.TextLayer({
                 textContentSource: textContent,
                 container: textContainer,
-                viewport,
+                viewport: cssViewport,
               });
 
               await activeTextLayer.render();
@@ -370,7 +376,14 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
       if (activeRenderTask) activeRenderTask.cancel();
       if (activeTextLayer) activeTextLayer.cancel();
     };
-  }, [isTouchDevice, pdfDoc, pageNumber, scale, onMeasureNativeSize]);
+  }, [
+    isTouchDevice,
+    pdfDoc,
+    pageNumber,
+    scale,
+    visualViewportScale,
+    onMeasureNativeSize,
+  ]);
 
   const commitDraftMarkup = useCallback(
     (

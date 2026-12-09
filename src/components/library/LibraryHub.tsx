@@ -24,7 +24,6 @@ import {
   flushSyncQueueNow,
   pullLibraryFromCloud,
 } from '@/lib/db/syncEngine';
-import { ensureDemoSeeded } from '@/lib/pdf/demoPdfGenerator';
 import {
   ensureLocalThumbnailGenerated,
   ingestUploadedPdfFile,
@@ -62,13 +61,12 @@ export function LibraryHub() {
     removeDocument,
   } = useLibraryStore();
 
-  // Boot local IndexedDB + Demo Seeder or Cloud Auth Sync
+  // Boot local IndexedDB or Cloud Auth Sync
   useEffect(() => {
     let active = true;
 
     async function boot() {
       if (mode === 'local-demo') {
-        await ensureDemoSeeded();
         await hydrateLibrary();
         return;
       }
@@ -82,8 +80,6 @@ export function LibraryHub() {
           setAuthUser({ id: user.id, email: user.email ?? null });
           await flushSyncQueueNow();
           await pullLibraryFromCloud();
-        } else {
-          await ensureDemoSeeded();
         }
       }
       if (active) {
@@ -97,7 +93,7 @@ export function LibraryHub() {
     };
   }, [hydrateLibrary, mode]);
 
-  // Lazily generate page-1 WebP thumbnails for any local PDF missing one (e.g., seeded Demo PDF)
+  // Lazily generate page-1 WebP thumbnails for any local PDF missing one
   useEffect(() => {
     if (!isHydrated) return;
     for (const doc of documents) {

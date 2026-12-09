@@ -72,8 +72,8 @@ export function computeDraggedImageRect(
 }
 
 /**
- * Aspect-ratio-locked 4-corner resize keeping the opposite corner anchored
- * and clamping strictly inside [0.0, 1.0] without image distortion.
+ * Smooth, continuous aspect-ratio-locked 4-corner resize using diagonal vector
+ * dot-product projection in pixel space (zero discontinuity across 45° angles).
  */
 export function computeResizedImageRect(params: {
   initial: NormalizedRect;
@@ -101,19 +101,22 @@ export function computeResizedImageRect(params: {
   const isWest = corner === 'nw' || corner === 'sw';
   const isNorth = corner === 'nw' || corner === 'ne';
 
-  // Project horizontal & vertical drag deltas into a unified candidate width
-  const widthFromX = isWest
-    ? initial.width - deltaNormX
-    : initial.width + deltaNormX;
-  const heightFromY = isNorth
-    ? initial.height - deltaNormY
-    : initial.height + deltaNormY;
-  const widthFromY = heightFromY / heightPerWidth;
+  // Convert normalized box & drag delta into uniform isotropic units (pageHeight = 1, pageWidth = pageAspect)
+  const wIso = initial.width * safePageAspect;
+  const hIso = initial.height;
+  const diagIso = Math.hypot(wIso, hIso);
 
-  const candidateWidth =
-    Math.abs(deltaNormX) >= Math.abs(deltaNormY) ? widthFromX : widthFromY;
+  const dirX = isWest ? -wIso / diagIso : wIso / diagIso;
+  const dirY = isNorth ? -hIso / diagIso : hIso / diagIso;
 
-  // Bound max width so neither anchored nor dragged edge can escape [0, 1]
+  const dxIso = deltaNormX * safePageAspect;
+  const dyIso = deltaNormY;
+
+  // Smooth linear projection along the corner's exact outward diagonal
+  const deltaDiag = dxIso * dirX + dyIso * dirY;
+  const scaleFactor = Math.max(0.05, (diagIso + deltaDiag) / Math.max(0.0001, diagIso));
+  const candidateWidth = initial.width * scaleFactor;
+
   const maxWidthByX = isWest ? anchorRight : 1 - initial.x;
   const maxHeightByY = isNorth ? anchorBottom : 1 - initial.y;
   const maxWidthByY = maxHeightByY / heightPerWidth;

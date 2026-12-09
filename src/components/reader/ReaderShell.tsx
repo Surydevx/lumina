@@ -34,7 +34,6 @@ import {
   syncDocumentAndSubscribeRealtime,
 } from '@/lib/db/syncEngine';
 import { useIsTouchDevice } from '@/lib/hooks/useIsTouchDevice';
-import { ensureDemoSeeded } from '@/lib/pdf/demoPdfGenerator';
 import { ingestStudyImage } from '@/lib/pdf/imagePipeline';
 import {
   createPdfLoadingTask,
@@ -224,10 +223,6 @@ export function ReaderShell({
 
     async function load() {
       try {
-        if (appMode === 'local-demo') {
-          await ensureDemoSeeded();
-        }
-
         const db = getLuminaDb();
         const [record, savedState] = await Promise.all([
           db.documents.get(docId),

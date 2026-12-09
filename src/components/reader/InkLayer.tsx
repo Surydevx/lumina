@@ -36,7 +36,8 @@ export const InkLayer = memo(function InkLayer({
   activeInkWidth,
 }: InkLayerProps) {
   const svgRef = useRef<SVGSVGElement | null>(null);
-  const isDrawingRef = useRef(false);
+  const activePointersRef = useRef<Set<number>>(new Set());
+  const activeStrokePointerIdRef = useRef<number | null>(null);
   const isErasingRef = useRef(false);
   const livePointsRef = useRef<InkPoint[]>([]);
   const [livePoints, setLivePoints] = useState<InkPoint[]>([]);
@@ -110,14 +111,38 @@ export const InkLayer = memo(function InkLayer({
     }
   };
 
+  const abortLiveStroke = () => {
+    activeStrokePointerIdRef.current = null;
+    isErasingRef.current = false;
+    livePointsRef.current = [];
+    setLivePoints([]);
+  };
+
   const handlePointerDown = (event: React.PointerEvent<SVGSVGElement>) => {
-    if (!capturePointer || event.button !== 0) return;
+    if (!capturePointer) return;
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+
     const svg = svgRef.current;
     if (!svg) return;
 
+    activePointersRef.current.add(event.pointerId);
+
+    // Multi-touch guard: if 2+ fingers touch the screen, immediately abort ink so
+    // pinch/scroll gestures NEVER create zig-zag glitches!
+    if (activePointersRef.current.size > 1 || !event.isPrimary) {
+      abortLiveStroke();
+      return;
+    }
+
     event.stopPropagation();
     event.preventDefault();
-    svg.setPointerCapture(event.pointerId);
+    try {
+      svg.setPointerCapture(event.pointerId);
+    } catch {
+      // Safe fallback
+    }
+
+    activeStrokePointerIdRef.current = event.pointerId;
 
     if (isEraser) {
       isErasingRef.current = true;
@@ -132,7 +157,6 @@ export const InkLayer = memo(function InkLayer({
     );
     if (!norm) return;
 
-    isDrawingRef.current = true;
     const pressure = event.pressure > 0 ? event.pressure : 0.5;
     const initial: InkPoint[] = [[norm.x, norm.y, pressure]];
     livePointsRef.current = initial;
@@ -141,6 +165,13 @@ export const InkLayer = memo(function InkLayer({
 
   const handlePointerMove = (event: React.PointerEvent<SVGSVGElement>) => {
     if (!capturePointer) return;
+    if (
+      activePointersRef.current.size > 1 ||
+      event.pointerId !== activeStrokePointerIdRef.current
+    ) {
+      return;
+    }
+
     const svg = svgRef.current;
     if (!svg) return;
 
@@ -150,7 +181,7 @@ export const InkLayer = memo(function InkLayer({
       return;
     }
 
-    if (!isDrawingRef.current) return;
+    if (livePointsRef.current.length === 0) return;
     event.stopPropagation();
 
     const rect = svg.getBoundingClientRect();
@@ -176,21 +207,30 @@ export const InkLayer = memo(function InkLayer({
   };
 
   const finishStroke = (event: React.PointerEvent<SVGSVGElement>) => {
-    if (isErasingRef.current) {
-      event.stopPropagation();
-      isErasingRef.current = false;
+    activePointersRef.current.delete(event.pointerId);
+
+    if (event.pointerId !== activeStrokePointerIdRef.current) {
       return;
     }
 
-    if (!isDrawingRef.current) return;
+    const wasCancelled = event.type === 'pointercancel';
+    try {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    } catch {
+      // Ignore if already released
+    }
+
+    if (isErasingRef.current) {
+      event.stopPropagation();
+      abortLiveStroke();
+      return;
+    }
+
     event.stopPropagation();
-    isDrawingRef.current = false;
-
     const committedPoints = livePointsRef.current;
-    livePointsRef.current = [];
-    setLivePoints([]);
+    abortLiveStroke();
 
-    if (committedPoints.length === 0) return;
+    if (wasCancelled || committedPoints.length === 0) return;
 
     createAnnotation({
       documentId,
@@ -237,11 +277,7 @@ export const InkLayer = memo(function InkLayer({
       )}
 
       {livePath ? (
-        <path
-          d={livePath}
-          fill={activeInkColor}
-          fillOpacity={0.92}
-        />
+        <path d={livePath} fill={activeInkColor} fillOpacity={0.92} />
       ) : null}
     </svg>
   );
