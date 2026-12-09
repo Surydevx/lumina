@@ -28,9 +28,11 @@ export interface OutlineNode {
 }
 
 export const PDF_VIRTUAL_OVERSCAN = 2;
-export const PDF_PAGE_GAP_PX = 24;
-export const MAX_RENDER_DPR = 3;
-export const MAX_CANVAS_PIXELS = 16_000_000;
+export const PDF_PAGE_GAP_PX = 20;
+export const MAX_RENDER_DPR = 3.5;
+export const MOBILE_MIN_CANVAS_WIDTH_PX = 1280;
+export const MOBILE_MAX_CANVAS_PIXELS = 4_500_000;
+export const DESKTOP_MAX_CANVAS_PIXELS = 12_000_000;
 
 let cachedPdfJs: PdfJsLib | null = null;
 

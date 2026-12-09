@@ -30,10 +30,10 @@ const CORNERS: ReadonlyArray<{
   className: string;
   label: string;
 }> = [
-  { corner: 'nw', className: '-left-1.5 -top-1.5 cursor-nwse-resize', label: 'Resize top-left' },
-  { corner: 'ne', className: '-right-1.5 -top-1.5 cursor-nesw-resize', label: 'Resize top-right' },
-  { corner: 'sw', className: '-bottom-1.5 -left-1.5 cursor-nesw-resize', label: 'Resize bottom-left' },
-  { corner: 'se', className: '-bottom-1.5 -right-1.5 cursor-nwse-resize', label: 'Resize bottom-right' },
+  { corner: 'nw', className: '-left-2.5 -top-2.5 cursor-nwse-resize sm:-left-1.5 sm:-top-1.5', label: 'Resize top-left' },
+  { corner: 'ne', className: '-right-2.5 -top-2.5 cursor-nesw-resize sm:-right-1.5 sm:-top-1.5', label: 'Resize top-right' },
+  { corner: 'sw', className: '-bottom-2.5 -left-2.5 cursor-nesw-resize sm:-bottom-1.5 sm:-left-1.5', label: 'Resize bottom-left' },
+  { corner: 'se', className: '-bottom-2.5 -right-2.5 cursor-nwse-resize sm:-bottom-1.5 sm:-right-1.5', label: 'Resize bottom-right' },
 ];
 
 export function ResizableImageNode({
@@ -54,9 +54,10 @@ export function ResizableImageNode({
   const committedRect = payload.kind === 'image' ? payload.rect : null;
   const imageAspectRatio = payload.kind === 'image' ? payload.aspectRatio : 1;
 
+  const nodeRef = useRef<HTMLDivElement | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const pendingRectRef = useRef<NormalizedRect | null>(null);
   const [imageUrl, setImageUrl] = useState<string | null>(null);
-  const [draftRect, setDraftRect] = useState<NormalizedRect | null>(null);
-  const draftRectRef = useRef<NormalizedRect | null>(null);
 
   const interactionRef = useRef<
     | {
@@ -90,15 +91,22 @@ export function ResizableImageNode({
     };
   }, [documentId, localBlobKey, r2Key]);
 
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    };
+  }, []);
+
   if (!committedRect || payload.kind !== 'image') {
     return null;
   }
 
-  const activeRect = draftRect ?? committedRect;
   const pageAspectRatio = pageWidth / Math.max(1, pageHeight);
 
   const handleStartDrag = (event: React.PointerEvent<HTMLDivElement>) => {
     if (!interactive) return;
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+
     event.stopPropagation();
     event.preventDefault();
     onSelect(annotation.id);
@@ -108,8 +116,9 @@ export function ResizableImageNode({
       mode: 'drag',
       startX: event.clientX,
       startY: event.clientY,
-      initialRect: activeRect,
+      initialRect: committedRect,
     };
+    pendingRectRef.current = null;
   };
 
   const handleStartResize = (
@@ -117,6 +126,8 @@ export function ResizableImageNode({
     event: React.PointerEvent<HTMLButtonElement>,
   ) => {
     if (!interactive) return;
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+
     event.stopPropagation();
     event.preventDefault();
     onSelect(annotation.id);
@@ -127,15 +138,17 @@ export function ResizableImageNode({
       corner,
       startX: event.clientX,
       startY: event.clientY,
-      initialRect: activeRect,
+      initialRect: committedRect,
     };
+    pendingRectRef.current = null;
   };
 
+  // Runs 100% on GPU compositor via rAF — ZERO React re-renders while dragging or resizing!
   const handlePointerMove = (event: React.PointerEvent<HTMLElement>) => {
     const active = interactionRef.current;
     if (!active) return;
-    event.stopPropagation();
 
+    event.stopPropagation();
     const deltaNormX = (event.clientX - active.startX) / Math.max(1, pageWidth);
     const deltaNormY = (event.clientY - active.startY) / Math.max(1, pageHeight);
 
@@ -151,18 +164,59 @@ export function ResizableImageNode({
             pageAspectRatio,
           });
 
-    draftRectRef.current = nextRect;
-    setDraftRect(nextRect);
+    pendingRectRef.current = nextRect;
+
+    if (rafRef.current !== null) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      const el = nodeRef.current;
+      const rect = pendingRectRef.current;
+      const curr = interactionRef.current;
+      if (!el || !rect || !curr) return;
+
+      if (curr.mode === 'drag') {
+        const dxPx = (rect.x - curr.initialRect.x) * pageWidth;
+        const dyPx = (rect.y - curr.initialRect.y) * pageHeight;
+        el.style.transform = `translate3d(${dxPx.toFixed(1)}px, ${dyPx.toFixed(1)}px, 0)`;
+      } else {
+        el.style.left = `${rect.x * 100}%`;
+        el.style.top = `${rect.y * 100}%`;
+        el.style.width = `${rect.width * 100}%`;
+        el.style.height = `${rect.height * 100}%`;
+      }
+    });
   };
 
   const handlePointerEnd = (event: React.PointerEvent<HTMLElement>) => {
     if (!interactionRef.current) return;
     event.stopPropagation();
-    interactionRef.current = null;
 
-    const finalRect = draftRectRef.current;
-    draftRectRef.current = null;
-    setDraftRect(null);
+    try {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    } catch {
+      // Ignore if pointer capture already released
+    }
+
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+
+    const finalRect = pendingRectRef.current;
+    interactionRef.current = null;
+    pendingRectRef.current = null;
+
+    const el = nodeRef.current;
+    if (el) {
+      el.style.transform = '';
+      if (finalRect) {
+        // Snap DOM style synchronously before Zustand commit so there is 0ms jump/flicker
+        el.style.left = `${finalRect.x * 100}%`;
+        el.style.top = `${finalRect.y * 100}%`;
+        el.style.width = `${finalRect.width * 100}%`;
+        el.style.height = `${finalRect.height * 100}%`;
+      }
+    }
 
     if (finalRect) {
       onCommitRect(annotation.id, finalRect);
@@ -171,6 +225,7 @@ export function ResizableImageNode({
 
   return (
     <div
+      ref={nodeRef}
       data-annotation-id={annotation.id}
       data-annotation-type="image"
       data-selected={isSelected ? 'true' : 'false'}
@@ -184,20 +239,22 @@ export function ResizableImageNode({
         onSelect(annotation.id);
       }}
       style={{
-        left: `${activeRect.x * 100}%`,
-        top: `${activeRect.y * 100}%`,
-        width: `${activeRect.width * 100}%`,
-        height: `${activeRect.height * 100}%`,
+        left: `${committedRect.x * 100}%`,
+        top: `${committedRect.y * 100}%`,
+        width: `${committedRect.width * 100}%`,
+        height: `${committedRect.height * 100}%`,
+        willChange: 'transform',
       }}
       className={cn(
-        'group absolute select-none rounded-[4px] transition-shadow',
-        interactive ? 'pointer-events-auto cursor-grab active:cursor-grabbing' : 'pointer-events-none',
+        'group absolute touch-none select-none rounded-[4px]',
+        interactive
+          ? 'pointer-events-auto cursor-grab active:cursor-grabbing'
+          : 'pointer-events-none',
         isSelected
           ? 'ring-2 ring-sky-400 shadow-[0_10px_30px_rgba(0,0,0,0.45)]'
           : 'hover:ring-1 hover:ring-sky-400/60',
       )}
     >
-      {/* Image renders strictly OUTSIDE the OLED canvas filter so colors stay 100% true */}
       {imageUrl ? (
         <img
           src={imageUrl}
@@ -207,18 +264,17 @@ export function ResizableImageNode({
         />
       ) : (
         <div className="flex h-full w-full items-center justify-center rounded-[3px] border border-zinc-700 bg-zinc-900/90 font-mono text-[10px] text-zinc-400">
-          Loading image…
+          Loading…
         </div>
       )}
 
-      {/* Selected Image Mini Controls */}
       {isSelected && interactive && (
         <>
           <div
             onPointerDown={(e) => e.stopPropagation()}
             onPointerUp={(e) => e.stopPropagation()}
             onClick={(e) => e.stopPropagation()}
-            className="absolute -top-9 left-1/2 z-50 flex -translate-x-1/2 items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950/95 px-1.5 py-1 text-zinc-100 shadow-lg backdrop-blur-md"
+            className="absolute -top-10 left-1/2 z-50 flex -translate-x-1/2 items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950/95 px-1.5 py-1 text-zinc-100 shadow-lg"
           >
             <span className="flex items-center gap-1 px-1 font-mono text-[10px] text-zinc-400">
               <Move className="h-3 w-3" />
@@ -245,7 +301,6 @@ export function ResizableImageNode({
             </button>
           </div>
 
-          {/* 4 Aspect-Ratio-Locked Corner Resize Handles */}
           {CORNERS.map(({ corner, className, label }) => (
             <button
               key={corner}
@@ -258,7 +313,7 @@ export function ResizableImageNode({
               onPointerCancel={handlePointerEnd}
               onClick={(e) => e.stopPropagation()}
               className={cn(
-                'absolute z-50 h-3 w-3 rounded-full border border-zinc-950 bg-sky-400 shadow-sm transition-transform hover:scale-125',
+                'absolute z-50 h-5 w-5 touch-none rounded-full border-2 border-zinc-950 bg-sky-400 shadow-md transition-transform hover:scale-125 sm:h-3.5 sm:w-3.5 sm:border',
                 className,
               )}
             />

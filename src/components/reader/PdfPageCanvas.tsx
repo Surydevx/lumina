@@ -22,9 +22,11 @@ import {
   hitTestHighlightAnnotations,
 } from '@/lib/pdf/normalizeCoords';
 import {
+  DESKTOP_MAX_CANVAS_PIXELS,
   getPdfJs,
-  MAX_CANVAS_PIXELS,
   MAX_RENDER_DPR,
+  MOBILE_MAX_CANVAS_PIXELS,
+  MOBILE_MIN_CANVAS_WIDTH_PX,
   type PageNativeSize,
   type PdfJsLib,
 } from '@/lib/pdf/pdfWorker';
@@ -34,6 +36,7 @@ import {
 } from '@/lib/pdf/readerTheme';
 import { cn } from '@/lib/utils';
 import { useAnnotationsStore } from '@/store/useAnnotationsStore';
+import { useReaderStore } from '@/store/useReaderStore';
 import type {
   AnnotationRecord,
   NormalizedPoint,
@@ -234,17 +237,23 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
     textInteractionEnabled,
   ]);
 
-  // Hi-DPI Canvas + Deferred TextLayer Render Pipeline (fast on A3 & mobile)
+  // Hi-DPI Canvas + Priority Staggered Render Pipeline (crisp on phones, fast on A3)
   useEffect(() => {
     let cancelled = false;
     let activeRenderTask: RenderTask | null = null;
     let activeTextLayer: PdfTextLayerInstance | null = null;
+    let startTimer: ReturnType<typeof setTimeout> | null = null;
     let textLayerTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const distFromCurrent = Math.abs(
+      pageNumber - useReaderStore.getState().currentPage,
+    );
+    const staggerMs = distFromCurrent === 0 ? 0 : Math.min(220, distFromCurrent * 110);
 
     async function renderPage() {
       const canvas = canvasRef.current;
       const textContainer = textLayerRef.current;
-      if (!canvas || !textContainer) return;
+      if (!canvas || !textContainer || cancelled) return;
 
       try {
         const [pdfjs, page] = await Promise.all([
@@ -264,12 +273,16 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
         const cssH = Math.max(1, Math.floor(viewport.height));
 
         const basePixels = cssW * cssH;
-        const budgetDpr = Math.sqrt(MAX_CANVAS_PIXELS / basePixels);
+        const maxPixels = isTouchDevice
+          ? MOBILE_MAX_CANVAS_PIXELS
+          : DESKTOP_MAX_CANVAS_PIXELS;
+        const budgetDpr = Math.sqrt(maxPixels / basePixels);
         const deviceDpr = window.devicePixelRatio || 1;
-        const dpr = Math.max(
-          1,
-          Math.min(Math.max(deviceDpr, 1.5), MAX_RENDER_DPR, budgetDpr),
-        );
+        // On narrow phones (< 600px), enforce >= 1280px backing width so small PDF text stays razor-sharp
+        const minMobileDpr =
+          cssW < 600 ? MOBILE_MIN_CANVAS_WIDTH_PX / cssW : 1.5;
+        const targetDpr = Math.max(deviceDpr, minMobileDpr);
+        const dpr = Math.max(1, Math.min(targetDpr, MAX_RENDER_DPR, budgetDpr));
 
         const ctx = canvas.getContext('2d', { alpha: false });
         if (!ctx || cancelled) return;
@@ -291,7 +304,6 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
 
         setRendered(true);
 
-        // Defer TextLayer build by 1 frame so the crisp canvas paints immediately
         textLayerTimer = setTimeout(() => {
           void (async () => {
             if (cancelled) return;
@@ -300,8 +312,8 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
               if (cancelled) return;
 
               textContainer.replaceChildren();
-              textContainer.style.width = `${viewport.width}px`;
-              textContainer.style.height = `${viewport.height}px`;
+              textContainer.style.width = `${cssW}px`;
+              textContainer.style.height = `${cssH}px`;
               textContainer.style.setProperty(
                 '--scale-factor',
                 String(viewport.scale),
@@ -332,7 +344,7 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
               }
             }
           })();
-        }, 0);
+        }, 16);
       } catch (error) {
         if (!cancelled && !isCancelledPdfError(error)) {
           console.error(
@@ -343,15 +355,22 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
       }
     }
 
-    void renderPage();
+    if (staggerMs === 0) {
+      void renderPage();
+    } else {
+      startTimer = setTimeout(() => {
+        void renderPage();
+      }, staggerMs);
+    }
 
     return () => {
       cancelled = true;
+      if (startTimer) clearTimeout(startTimer);
       if (textLayerTimer) clearTimeout(textLayerTimer);
       if (activeRenderTask) activeRenderTask.cancel();
       if (activeTextLayer) activeTextLayer.cancel();
     };
-  }, [pdfDoc, pageNumber, scale, onMeasureNativeSize]);
+  }, [isTouchDevice, pdfDoc, pageNumber, scale, onMeasureNativeSize]);
 
   const commitDraftMarkup = useCallback(
     (

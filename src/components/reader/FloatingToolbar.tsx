@@ -305,12 +305,12 @@ export function FloatingToolbar({
           </div>
         )}
 
-        {/* Primary Animated Glassmorphic Dock (Responsive on Mobile & Desktop) */}
+        {/* Primary Animated Glassmorphic Dock (Responsive & Horizontally Scrollable on Mobile) */}
         <div
           role="toolbar"
           aria-label="Reader Toolbar"
           className={cn(
-            'pointer-events-auto flex max-w-[calc(100vw-1rem)] items-center gap-1 rounded-2xl border px-1.5 py-1.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] transition-all duration-300 ease-out sm:px-2',
+            'pointer-events-auto flex max-w-[calc(100vw-1rem)] items-center gap-1 overflow-x-auto no-scrollbar touch-pan-x rounded-2xl border px-2 py-1.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] transition-all duration-300 ease-out',
             theme.toolbar,
             effectiveTucked
               ? 'translate-y-8 opacity-35 hover:translate-y-0 hover:opacity-100'
@@ -336,7 +336,7 @@ export function FloatingToolbar({
           </Tooltip>
 
           {/* Tools */}
-          <div className="flex items-center gap-0.5">
+          <div className="flex shrink-0 items-center gap-0.5">
             {TOOL_BUTTONS.map(({ tool, label, shortcut, icon: Icon }) => {
               const active = activeTool === tool;
               return (
@@ -371,10 +371,10 @@ export function FloatingToolbar({
             })}
           </div>
 
-          <Separator orientation="vertical" className="mx-0.5 h-5 opacity-35" />
+          <Separator orientation="vertical" className="mx-0.5 h-5 shrink-0 opacity-35" />
 
           {/* Undo / Redo Buttons */}
-          <div className="flex items-center gap-0.5">
+          <div className="flex shrink-0 items-center gap-0.5">
             <Tooltip>
               <TooltipTrigger asChild>
                 <button
@@ -412,9 +412,9 @@ export function FloatingToolbar({
             </Tooltip>
           </div>
 
-          <Separator orientation="vertical" className="mx-0.5 h-5 opacity-35" />
+          <Separator orientation="vertical" className="mx-0.5 h-5 shrink-0 opacity-35" />
 
-          {/* Always-Visible Page Counter (fits cleanly on 360px phones!) */}
+          {/* Always-Visible Page Counter */}
           <div className="flex shrink-0 items-center gap-0.5">
             <button
               type="button"
@@ -466,12 +466,9 @@ export function FloatingToolbar({
             </button>
           </div>
 
-          {/* Desktop Zoom Controls */}
-          <Separator
-            orientation="vertical"
-            className="mx-0.5 hidden h-5 opacity-35 md:block"
-          />
-          <div className="hidden items-center gap-0.5 md:flex">
+          {/* Zoom Controls (Visible on Mobile & Desktop) */}
+          <Separator orientation="vertical" className="mx-0.5 h-5 shrink-0 opacity-35" />
+          <div className="flex shrink-0 items-center gap-0.5">
             <Tooltip>
               <TooltipTrigger asChild>
                 <button
@@ -524,7 +521,7 @@ export function FloatingToolbar({
             </Tooltip>
           </div>
 
-          <Separator orientation="vertical" className="mx-0.5 h-5 opacity-35" />
+          <Separator orientation="vertical" className="mx-0.5 h-5 shrink-0 opacity-35" />
 
           {/* Theme Switcher: 1-tap cycle on mobile, 3-icon segmented bar on desktop */}
           <button
@@ -539,7 +536,7 @@ export function FloatingToolbar({
             <ActiveThemeIcon className="h-4 w-4" />
           </button>
 
-          <div className="hidden items-center gap-0.5 rounded-xl border border-current/10 p-0.5 sm:flex">
+          <div className="hidden shrink-0 items-center gap-0.5 rounded-xl border border-current/10 p-0.5 sm:flex">
             {THEME_ORDER.map((mode) => {
               const { label, icon: Icon } = THEME_META[mode];
               const active = themeMode === mode;

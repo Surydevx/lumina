@@ -8,6 +8,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type ForwardedRef,
 } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type { PDFDocumentProxy } from 'pdfjs-dist/types/src/display/api';
@@ -61,10 +62,7 @@ interface VirtualPdfViewportProps {
   onUserScrollActivity?: () => void;
 }
 
-export const VirtualPdfViewport = forwardRef<
-  VirtualPdfViewportHandle,
-  VirtualPdfViewportProps
->(function VirtualPdfViewport(
+export const VirtualPdfViewport = forwardRef(function VirtualPdfViewport(
   {
     documentId,
     userId,
@@ -88,19 +86,21 @@ export const VirtualPdfViewport = forwardRef<
     onPageChange,
     onZoomChange,
     onUserScrollActivity,
-  },
-  ref,
+  }: VirtualPdfViewportProps,
+  ref: ForwardedRef<VirtualPdfViewportHandle>,
 ) {
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const [viewportWidth, setViewportWidth] = useState<number | null>(null);
+  const scrollContainerRef = useRef(null as HTMLDivElement | null);
+  const [viewportWidth, setViewportWidth] = useState(null as number | null);
 
-  const pageSizesRef = useRef<Map<number, PageNativeSize>>(new Map());
+  const pageSizesRef = useRef(new Map() as Map<number, PageNativeSize>);
   const [, setSizeRevision] = useState(0);
 
   const prevZoomRef = useRef(zoomLevel);
   const initialScrollAppliedRef = useRef(false);
+  const lastReportedPageRef = useRef(initialPage);
+  const scrollRafRef = useRef(null as number | null);
 
-  // Measure real width synchronously BEFORE first PDF canvas paints (eliminates double-render on mobile!)
+  // Measure real width synchronously before first PDF canvas paints
   useLayoutEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
@@ -148,7 +148,7 @@ export const VirtualPdfViewport = forwardRef<
     count: pdfDoc.numPages,
     getScrollElement: () => scrollContainerRef.current,
     estimateSize: (index) => getMetricsForIndex(index).cssHeight + PDF_PAGE_GAP_PX,
-    overscan: zoomLevel >= 1.75 ? 1 : PDF_VIRTUAL_OVERSCAN,
+    overscan: isTouchDevice || zoomLevel >= 1.75 ? 1 : PDF_VIRTUAL_OVERSCAN,
   });
 
   useEffect(() => {
@@ -209,32 +209,50 @@ export const VirtualPdfViewport = forwardRef<
     [defaultPageSize.height, defaultPageSize.width, virtualizer],
   );
 
-  const handleScroll = useCallback(() => {
-    onUserScrollActivity?.();
-
-    const el = scrollContainerRef.current;
-    if (!el) return;
-
-    const items = virtualizer.getVirtualItems();
-    if (items.length === 0) return;
-
-    const viewportCenter = el.scrollTop + el.clientHeight * 0.42;
-    let closestIndex = items[0].index;
-    let smallestDistance = Infinity;
-
-    for (const item of items) {
-      const itemCenter = item.start + item.size / 2;
-      const dist = Math.abs(itemCenter - viewportCenter);
-      if (dist < smallestDistance) {
-        smallestDistance = dist;
-        closestIndex = item.index;
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
       }
+    };
+  }, []);
+
+  const handleScroll = useCallback(() => {
+    if (!isTouchDevice) {
+      onUserScrollActivity?.();
     }
 
-    const scrollable = Math.max(1, el.scrollHeight - el.clientHeight);
-    const ratio = Math.min(1, Math.max(0, el.scrollTop / scrollable));
-    onPageChange(closestIndex + 1, ratio);
-  }, [onPageChange, onUserScrollActivity, virtualizer]);
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const el = scrollContainerRef.current;
+      if (!el) return;
+
+      const items = virtualizer.getVirtualItems();
+      if (items.length === 0) return;
+
+      const viewportCenter = el.scrollTop + el.clientHeight * 0.42;
+      let closestIndex = items[0].index;
+      let smallestDistance = Infinity;
+
+      for (const item of items) {
+        const itemCenter = item.start + item.size / 2;
+        const dist = Math.abs(itemCenter - viewportCenter);
+        if (dist < smallestDistance) {
+          smallestDistance = dist;
+          closestIndex = item.index;
+        }
+      }
+
+      const nextPage = closestIndex + 1;
+      if (nextPage !== lastReportedPageRef.current) {
+        lastReportedPageRef.current = nextPage;
+        const scrollable = Math.max(1, el.scrollHeight - el.clientHeight);
+        const ratio = Math.min(1, Math.max(0, el.scrollTop / scrollable));
+        onPageChange(nextPage, ratio);
+      }
+    });
+  }, [isTouchDevice, onPageChange, onUserScrollActivity, virtualizer]);
 
   useEffect(() => {
     const el = scrollContainerRef.current;
@@ -258,6 +276,7 @@ export const VirtualPdfViewport = forwardRef<
     () => ({
       scrollToPage: (pageNumber: number) => {
         const clamped = Math.max(1, Math.min(pdfDoc.numPages, pageNumber));
+        lastReportedPageRef.current = clamped;
         virtualizer.scrollToIndex(clamped - 1, { align: 'start' });
       },
       scrollToRatio: (ratio: number) => {
@@ -309,6 +328,7 @@ export const VirtualPdfViewport = forwardRef<
                 style={{
                   height: `${virtualRow.size}px`,
                   transform: `translateY(${virtualRow.start + 16}px)`,
+                  contain: 'layout style',
                 }}
               >
                 <PdfPageCanvas
