@@ -22,6 +22,7 @@ import {
 } from '@/lib/pdf/normalizeCoords';
 import {
   getPdfJs,
+  MAX_CANVAS_PIXELS,
   MAX_RENDER_DPR,
   type PageNativeSize,
   type PdfJsLib,
@@ -36,6 +37,7 @@ import type {
   AnnotationRecord,
   NormalizedPoint,
   ReaderTool,
+  TextMarkupStyle,
   ThemeMode,
 } from '@/types/domain';
 
@@ -51,11 +53,14 @@ interface PdfPageCanvasProps {
   scale: number;
   themeMode: ThemeMode;
   activeTool: ReaderTool;
+  activeMarkupStyle: TextMarkupStyle;
   activeHighlightColor: string;
   activeInkColor: string;
   activeInkWidth: number;
   selectedAnnotationId: string | null;
+  isTouchDevice: boolean;
   onSelectAnnotation: (annotationId: string | null) => void;
+  onChangeMarkupStyle: (style: TextMarkupStyle) => void;
   onOpenNoteDrawer: (annotationId: string) => void;
   onDropImageFile: (
     pageNumber: number,
@@ -86,11 +91,14 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
   scale,
   themeMode,
   activeTool,
+  activeMarkupStyle,
   activeHighlightColor,
   activeInkColor,
   activeInkWidth,
   selectedAnnotationId,
+  isTouchDevice,
   onSelectAnnotation,
+  onChangeMarkupStyle,
   onOpenNoteDrawer,
   onDropImageFile,
   onHoverPage,
@@ -99,7 +107,14 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
   const pageContainerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const textLayerRef = useRef<HTMLDivElement | null>(null);
-  const isSelectingTextRef = useRef(false);
+  const pointerDownRef = useRef<{
+    x: number;
+    y: number;
+    active: boolean;
+  }>({ x: 0, y: 0, active: false });
+  const touchSelectionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
 
   const [rendered, setRendered] = useState(false);
   const [isDragOverImage, setIsDragOverImage] = useState(false);
@@ -137,26 +152,93 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
         canvas.width = 0;
         canvas.height = 0;
       }
+      if (touchSelectionTimerRef.current) {
+        clearTimeout(touchSelectionTimerRef.current);
+      }
     };
   }, []);
 
+  const extractSelectionDraftForPage = useCallback((): SelectionDraft | null => {
+    const container = pageContainerRef.current;
+    const textLayer = textLayerRef.current;
+    if (!container || !textLayer) return null;
+
+    const selection = window.getSelection();
+    if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
+      return null;
+    }
+
+    const range = selection.getRangeAt(0);
+    // Ensure selection actually belongs to THIS page's TextLayer
+    if (
+      !textLayer.contains(range.startContainer) &&
+      !textLayer.contains(range.endContainer)
+    ) {
+      return null;
+    }
+
+    const quoteText = selection.toString().replace(/\s+/g, ' ').trim();
+    if (quoteText.length === 0) return null;
+
+    const pageRect = container.getBoundingClientRect();
+    const clientRects = getLeafTextClientRects(range);
+    const normalizedRects = domRectsToNormalized(clientRects, pageRect);
+    if (normalizedRects.length === 0) return null;
+
+    return {
+      pageNumber,
+      rects: normalizedRects,
+      quoteText,
+    };
+  }, [pageNumber]);
+
+  // On Android/iOS touchscreens, adjusting OS selection handles fires `selectionchange`
+  // without firing pointerup on TextLayer. Sync cleanly with a 180ms debounce!
   useEffect(() => {
-    if (!selectionDraft) return;
+    if (!textInteractionEnabled) return;
+
     const onSelectionChange = () => {
       const sel = window.getSelection();
       if (!sel || sel.isCollapsed) {
         setSelectionDraft(null);
+        return;
+      }
+
+      if (!isTouchDevice) return;
+
+      if (touchSelectionTimerRef.current) {
+        clearTimeout(touchSelectionTimerRef.current);
+      }
+      touchSelectionTimerRef.current = setTimeout(() => {
+        const draft = extractSelectionDraftForPage();
+        if (draft) {
+          onSelectAnnotation(null);
+          setOpenNoteForId(null);
+          setSelectionDraft(draft);
+        }
+      }, 180);
+    };
+
+    document.addEventListener('selectionchange', onSelectionChange);
+    return () => {
+      document.removeEventListener('selectionchange', onSelectionChange);
+      if (touchSelectionTimerRef.current) {
+        clearTimeout(touchSelectionTimerRef.current);
       }
     };
-    document.addEventListener('selectionchange', onSelectionChange);
-    return () =>
-      document.removeEventListener('selectionchange', onSelectionChange);
-  }, [selectionDraft]);
+  }, [
+    extractSelectionDraftForPage,
+    isTouchDevice,
+    onSelectAnnotation,
+    textInteractionEnabled,
+  ]);
 
+  // Hi-DPI Canvas + Deferred TextLayer Render Pipeline (fast on A3 & mobile)
   useEffect(() => {
     let cancelled = false;
     let activeRenderTask: RenderTask | null = null;
     let activeTextLayer: PdfTextLayerInstance | null = null;
+    let textLayerTimer: ReturnType<typeof setTimeout> | null = null;
 
     async function renderPage() {
       const canvas = canvasRef.current;
@@ -177,7 +259,13 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
         });
 
         const viewport = page.getViewport({ scale });
-        const dpr = Math.min(window.devicePixelRatio || 1, MAX_RENDER_DPR);
+        // Adaptive DPR pixel cap prevents giant A3 / 3x-mobile canvases from stalling CPU
+        const basePixels = Math.max(1, viewport.width * viewport.height);
+        const budgetDpr = Math.sqrt(MAX_CANVAS_PIXELS / basePixels);
+        const dpr = Math.max(
+          1,
+          Math.min(window.devicePixelRatio || 1, MAX_RENDER_DPR, budgetDpr),
+        );
 
         const ctx = canvas.getContext('2d', { alpha: false });
         if (!ctx || cancelled) return;
@@ -198,29 +286,48 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
 
         setRendered(true);
 
-        const textContent = await page.getTextContent();
-        if (cancelled) return;
+        // Defer TextLayer build by 1 frame so the crisp canvas paints immediately
+        textLayerTimer = setTimeout(() => {
+          void (async () => {
+            if (cancelled) return;
+            try {
+              const textContent = await page.getTextContent();
+              if (cancelled) return;
 
-        textContainer.replaceChildren();
-        textContainer.style.setProperty('--scale-factor', String(viewport.scale));
-        textContainer.style.setProperty(
-          '--total-scale-factor',
-          String(viewport.scale),
-        );
+              textContainer.replaceChildren();
+              textContainer.style.width = `${viewport.width}px`;
+              textContainer.style.height = `${viewport.height}px`;
+              textContainer.style.setProperty(
+                '--scale-factor',
+                String(viewport.scale),
+              );
+              textContainer.style.setProperty(
+                '--total-scale-factor',
+                String(viewport.scale),
+              );
 
-        activeTextLayer = new pdfjs.TextLayer({
-          textContentSource: textContent,
-          container: textContainer,
-          viewport,
-        });
+              activeTextLayer = new pdfjs.TextLayer({
+                textContentSource: textContent,
+                container: textContainer,
+                viewport,
+              });
 
-        await activeTextLayer.render();
-        if (cancelled) return;
+              await activeTextLayer.render();
+              if (cancelled) return;
 
-        // Append Mozilla endOfContent anchor so dragging across line gaps stays rock-steady
-        const endOfContent = document.createElement('div');
-        endOfContent.className = 'endOfContent';
-        textContainer.append(endOfContent);
+              const endOfContent = document.createElement('div');
+              endOfContent.className = 'endOfContent';
+              textContainer.append(endOfContent);
+            } catch (err) {
+              if (!cancelled && !isCancelledPdfError(err)) {
+                console.error(
+                  `[PdfPageCanvas] TextLayer failed on page ${pageNumber}:`,
+                  err,
+                );
+              }
+            }
+          })();
+        }, 0);
       } catch (error) {
         if (!cancelled && !isCancelledPdfError(error)) {
           console.error(
@@ -235,17 +342,19 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
 
     return () => {
       cancelled = true;
-      if (activeRenderTask) {
-        activeRenderTask.cancel();
-      }
-      if (activeTextLayer) {
-        activeTextLayer.cancel();
-      }
+      if (textLayerTimer) clearTimeout(textLayerTimer);
+      if (activeRenderTask) activeRenderTask.cancel();
+      if (activeTextLayer) activeTextLayer.cancel();
     };
   }, [pdfDoc, pageNumber, scale, onMeasureNativeSize]);
 
-  const commitDraftHighlight = useCallback(
-    (draft: SelectionDraft, color: string, openNoteEditor = false) => {
+  const commitDraftMarkup = useCallback(
+    (
+      draft: SelectionDraft,
+      color: string,
+      style: TextMarkupStyle,
+      openNoteEditor = false,
+    ) => {
       const created = createAnnotation({
         documentId,
         userId,
@@ -255,6 +364,7 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
         quoteText: draft.quoteText,
         payload: {
           kind: 'highlight',
+          style,
           rects: draft.rects,
         },
       });
@@ -272,48 +382,17 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
     [createAnnotation, documentId, onSelectAnnotation, userId],
   );
 
-  const finalizePointerSelection = useCallback(
-    (clientX: number, clientY: number) => {
-      if (!textInteractionEnabled) return;
+  const hitTestExistingHighlight = useCallback(
+    (clientX: number, clientY: number): AnnotationRecord | null => {
       const container = pageContainerRef.current;
-      if (!container) return;
+      if (!container) return null;
 
-      const pageRect = container.getBoundingClientRect();
-      const selection = window.getSelection();
-
-      // Case 1: Active text selection (drag, double-click word, or triple-click line)
-      if (selection && !selection.isCollapsed && selection.rangeCount > 0) {
-        const range = selection.getRangeAt(0);
-        const quoteText = selection.toString().replace(/\s+/g, ' ').trim();
-
-        if (quoteText.length > 0) {
-          const clientRects = getLeafTextClientRects(range);
-          const normalizedRects = domRectsToNormalized(clientRects, pageRect);
-
-          if (normalizedRects.length > 0) {
-            const draft: SelectionDraft = {
-              pageNumber,
-              rects: normalizedRects,
-              quoteText,
-            };
-
-            onSelectAnnotation(null);
-            setOpenNoteForId(null);
-
-            if (activeTool === 'highlight') {
-              commitDraftHighlight(draft, activeHighlightColor, false);
-            } else {
-              setSelectionDraft(draft);
-            }
-            return;
-          }
-        }
-      }
-
-      // Case 2: Non-drag click — hit-test highlights in reverse z-order
-      setSelectionDraft(null);
-      const normPoint = clientPointToNormalized(clientX, clientY, pageRect);
-      if (!normPoint) return;
+      const normPoint = clientPointToNormalized(
+        clientX,
+        clientY,
+        container.getBoundingClientRect(),
+      );
+      if (!normPoint) return null;
 
       const storeState = useAnnotationsStore.getState();
       const pageIds = storeState.byPage[pageNumber] ?? [];
@@ -325,33 +404,80 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
         }
       }
 
-      const hit = hitTestHighlightAnnotations(normPoint, pageHighlights);
-      if (hit) {
-        setOpenNoteForId(null);
-        onSelectAnnotation(hit.id);
-      } else {
-        setOpenNoteForId(null);
-        onSelectAnnotation(null);
+      const padding = isTouchDevice ? 0.01 : 0.004;
+      return hitTestHighlightAnnotations(normPoint, pageHighlights, padding);
+    },
+    [isTouchDevice, pageNumber],
+  );
+
+  /**
+   * Deterministic Tap-vs-Drag coordinator:
+   * - Single tap/click (< 6px movement, detail <= 1) prioritizes highlight hit-testing
+   *   so tapping ANY highlight ALWAYS opens AnnotationPopover reliably.
+   * - Dragging (>= 6px) or double/triple-click opens SelectionPopover or instant markup.
+   */
+  const finalizePointerInteraction = useCallback(
+    (clientX: number, clientY: number, dragDistance: number, clickCount: number) => {
+      if (!textInteractionEnabled) return;
+
+      const isSingleTap = dragDistance < 6 && clickCount <= 1;
+
+      if (isSingleTap) {
+        const hit = hitTestExistingHighlight(clientX, clientY);
+        if (hit) {
+          // Clear any accidental 1-character tap selection so AnnotationPopover never gets hijacked
+          window.getSelection()?.removeAllRanges();
+          setSelectionDraft(null);
+          setOpenNoteForId(null);
+          onSelectAnnotation(hit.id);
+          return;
+        }
       }
+
+      const draft = extractSelectionDraftForPage();
+      if (draft) {
+        onSelectAnnotation(null);
+        setOpenNoteForId(null);
+
+        if (activeTool === 'highlight') {
+          commitDraftMarkup(draft, activeHighlightColor, activeMarkupStyle, false);
+        } else {
+          setSelectionDraft(draft);
+        }
+        return;
+      }
+
+      // Empty space click: clear popovers
+      setSelectionDraft(null);
+      setOpenNoteForId(null);
+      onSelectAnnotation(null);
     },
     [
       activeHighlightColor,
+      activeMarkupStyle,
       activeTool,
-      commitDraftHighlight,
+      commitDraftMarkup,
+      extractSelectionDraftForPage,
+      hitTestExistingHighlight,
       onSelectAnnotation,
-      pageNumber,
       textInteractionEnabled,
     ],
   );
 
-  // Activate endOfContent boundary anchor on drag start inside TextLayer
   const handleTextLayerPointerDown = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
-      if (!textInteractionEnabled || event.button !== 0) return;
+      if (!textInteractionEnabled) return;
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
+
       const textContainer = textLayerRef.current;
       if (!textContainer) return;
 
-      isSelectingTextRef.current = true;
+      pointerDownRef.current = {
+        x: event.clientX,
+        y: event.clientY,
+        active: true,
+      };
+
       textContainer.classList.add('selecting');
       const end = textContainer.querySelector<HTMLDivElement>('.endOfContent');
       if (end) {
@@ -369,10 +495,9 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
     [textInteractionEnabled],
   );
 
-  // Dynamically track current hovered line so upward & downward drags stay anchored
   const handleTextLayerPointerMove = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
-      if (!isSelectingTextRef.current) return;
+      if (!pointerDownRef.current.active) return;
       const textContainer = textLayerRef.current;
       const target = event.target;
       if (
@@ -391,11 +516,11 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
     [],
   );
 
-  // Listen on window so releasing mouse past the page margin STILL commits smoothly
   useEffect(() => {
     const onWindowPointerUp = (event: PointerEvent) => {
-      if (!isSelectingTextRef.current) return;
-      isSelectingTextRef.current = false;
+      if (!pointerDownRef.current.active) return;
+      const start = pointerDownRef.current;
+      pointerDownRef.current = { x: 0, y: 0, active: false };
 
       const textContainer = textLayerRef.current;
       if (textContainer) {
@@ -408,8 +533,19 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
         }
       }
 
+      const dragDistance = Math.hypot(
+        event.clientX - start.x,
+        event.clientY - start.y,
+      );
+      const clickCount = event.detail ?? 1;
+
       requestAnimationFrame(() => {
-        finalizePointerSelection(event.clientX, event.clientY);
+        finalizePointerInteraction(
+          event.clientX,
+          event.clientY,
+          dragDistance,
+          clickCount,
+        );
       });
     };
 
@@ -419,7 +555,7 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
       window.removeEventListener('pointerup', onWindowPointerUp);
       window.removeEventListener('pointercancel', onWindowPointerUp);
     };
-  }, [finalizePointerSelection]);
+  }, [finalizePointerInteraction]);
 
   const handleCopyText = useCallback((text: string) => {
     if (!text) return;
@@ -501,12 +637,12 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
             className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center"
           >
             <span className="font-mono text-xs opacity-40">
-              Rendering page {pageNumber}…
+              Page {pageNumber}…
             </span>
           </div>
         )}
 
-        {/* Layer 2 (z-20): Direct sibling so mix-blend-screen / multiply blends cleanly with canvas */}
+        {/* Layer 2 (z-20/z-21): Direct sibling Highlight, Underline & Strikethrough Layer */}
         <HighlightLayer
           pageNumber={pageNumber}
           themeMode={themeMode}
@@ -519,11 +655,14 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
           }}
         />
 
-        {/* Layer 3 (z-30): PDF.js Selectable TextLayer with endOfContent anchor */}
+        {/* Layer 3 (z-30): PDF.js Selectable TextLayer (suppresses Android context menu overlap) */}
         <div
           ref={textLayerRef}
           onPointerDown={handleTextLayerPointerDown}
           onPointerMove={handleTextLayerPointerMove}
+          onContextMenu={(e) => {
+            if (isTouchDevice) e.preventDefault();
+          }}
           className={cn(
             'lumina-text-layer textLayer',
             !textInteractionEnabled && 'pointer-events-none select-none',
@@ -573,29 +712,47 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
         )}
       </div>
 
-      {/* Unclipped Floating Popovers */}
+      {/* Selection Popover (floats on laptop; docks thumb-reachable above bottom bar on phones!) */}
       {selectionDraft && (
         <SelectionPopover
           draft={selectionDraft}
           activeColor={activeHighlightColor}
-          onHighlight={(color, openNote) =>
-            commitDraftHighlight(selectionDraft, color, openNote)
+          activeStyle={activeMarkupStyle}
+          dockedMobile={isTouchDevice}
+          onStyleChange={onChangeMarkupStyle}
+          onApplyMarkup={(color, style, openNote) =>
+            commitDraftMarkup(selectionDraft, color, style, openNote)
           }
           onCopyText={(quote) => {
             handleCopyText(quote);
             window.getSelection()?.removeAllRanges();
             setSelectionDraft(null);
           }}
+          onDismiss={() => {
+            window.getSelection()?.removeAllRanges();
+            setSelectionDraft(null);
+          }}
         />
       )}
 
+      {/* Per-UUID Annotation Popover */}
       {selectedAnnotation &&
         selectedAnnotation.payload.kind === 'highlight' &&
         !selectionDraft && (
           <AnnotationPopover
             annotation={selectedAnnotation}
+            dockedMobile={isTouchDevice}
             initiallyOpenNote={openNoteForId === selectedAnnotation.id}
             onRecolor={(id, hex) => updateAnnotation(id, { color: hex })}
+            onChangeStyle={(id, nextStyle) => {
+              if (selectedAnnotation.payload.kind !== 'highlight') return;
+              updateAnnotation(id, {
+                payload: {
+                  ...selectedAnnotation.payload,
+                  style: nextStyle,
+                },
+              });
+            }}
             onSaveNote={(id, markdown) => {
               updateAnnotation(id, { noteMarkdown: markdown });
               toast.success(markdown ? 'Margin note saved' : 'Note cleared');

@@ -151,4 +151,31 @@ describe('Milestone 3 (a) — Normalized Coordinate Invariance Across Viewports 
     const hit2 = hitTestHighlightAnnotations(clickPoint!, [bottomHighlight]);
     expect(hit2?.id).toBe(bottomHighlight.id);
   });
+
+  it('coalesces ^nP_r / ^nC_r superscript + base + subscript math glyphs cleanly onto one line', () => {
+    const pageRect = { left: 0, top: 0, width: 1000, height: 1400 };
+    // Simulate LaTeX ^nP_r: tiny top-left "n", tall middle "P", tiny bottom-right "r"
+    const mathGlyphs = [
+      { left: 200, top: 298, width: 6, height: 8 },  // superscript n
+      { left: 207, top: 300, width: 12, height: 16 }, // base P
+      { left: 220, top: 310, width: 6, height: 8 },  // subscript r
+    ];
+
+    const normalized = domRectsToNormalized(mathGlyphs, pageRect);
+    expect(normalized).toHaveLength(1);
+    expect(normalized[0].x).toBeCloseTo(0.2, 3);
+    expect(normalized[0].width).toBeCloseTo(0.026, 3);
+  });
+
+  it('never bridges across a 2-column A3 gutter even on the exact same vertical line', () => {
+    const pageRect = { left: 0, top: 0, width: 1200, height: 1700 };
+    // Dense A3 small font (~12px tall) in Column 1 vs Column 2 separated by a 36px (3%) gutter
+    const twoColumnRects = [
+      { left: 60, top: 400, width: 480, height: 12 },  // Column 1 (ends at 540px = 45%)
+      { left: 576, top: 400, width: 480, height: 12 }, // Column 2 (starts at 576px = 48%)
+    ];
+
+    const normalized = domRectsToNormalized(twoColumnRects, pageRect);
+    expect(normalized).toHaveLength(2);
+  });
 });

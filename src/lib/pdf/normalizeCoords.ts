@@ -25,11 +25,10 @@ export interface PdfPointRect {
   height: number;
 }
 
-const MIN_NORM_WIDTH = 0.0012;
-const MIN_NORM_HEIGHT = 0.003;
+// Small enough to preserve A3 superscripts/subscripts (^nP_r, ^nC_r) while skipping zero-size artifacts
+const MIN_NORM_WIDTH = 0.0004;
+const MIN_NORM_HEIGHT = 0.0018;
 const MAX_SINGLE_GLYPH_HEIGHT = 0.14;
-/** Horizontal gap threshold (~2.4% of page width): bridges spaces/italics/math without bridging 2-column gaps */
-const MAX_SAME_LINE_GAP_NORM = 0.024;
 
 export function clamp01(value: number): number {
   if (!Number.isFinite(value)) return 0;
@@ -44,13 +43,11 @@ function roundNorm(value: number): number {
 
 /**
  * Extracts client rects strictly from intersected leaf Text nodes inside a DOM Range.
- * Prevents pdf.js `.markedContent` wrapper spans & empty whitespace/br nodes from
- * emitting overlapping duplicate boxes (especially in LaTeX / math PDFs).
+ * Prevents pdf.js `.markedContent` wrappers & empty space/br nodes from stacking duplicates.
  */
 export function getLeafTextClientRects(range: Range): DOMRect[] {
   if (range.collapsed) return [];
 
-  // Fast path: selection inside a single text node
   if (
     range.startContainer === range.endContainer &&
     range.startContainer.nodeType === Node.TEXT_NODE
@@ -70,15 +67,14 @@ export function getLeafTextClientRects(range: Range): DOMRect[] {
     if (node.nodeType === Node.TEXT_NODE && range.intersectsNode(node)) {
       const value = node.nodeValue ?? '';
       const start = node === range.startContainer ? range.startOffset : 0;
-      const end =
-        node === range.endContainer ? range.endOffset : value.length;
+      const end = node === range.endContainer ? range.endOffset : value.length;
 
       if (end > start && value.slice(start, end).trim().length > 0) {
         const subRange = document.createRange();
         subRange.setStart(node, start);
         subRange.setEnd(node, end);
         for (const r of Array.from(subRange.getClientRects())) {
-          if (r.width > 0.5 && r.height > 1) {
+          if (r.width > 0.3 && r.height > 0.8) {
             rects.push(r);
           }
         }
@@ -90,71 +86,108 @@ export function getLeafTextClientRects(range: Range): DOMRect[] {
   return rects.length > 0 ? rects : Array.from(range.getClientRects());
 }
 
+interface LineBucket {
+  top: number;
+  bottom: number;
+  maxHeight: number;
+  rects: NormalizedRect[];
+}
+
 /**
- * Coalesces fragmented glyph/italic/math rects that belong to the SAME visual
- * line within ONE single selection event, without ever merging different annotations
- * or bridging across multi-column gutters.
+ * Coalesces fragmented glyph/italic/math rects (^nP_r, ^nC_r, subscripts/superscripts)
+ * on the SAME visual line strictly WITHIN ONE single selection event.
+ *
+ * Uses a font-height-relative horizontal gap so A3 multi-column documents NEVER
+ * bridge across column gutters while inline math formulas coalesce cleanly!
  */
 function coalesceSameLineRectsWithinSelection(
   rects: NormalizedRect[],
 ): NormalizedRect[] {
   if (rects.length <= 1) return rects;
 
-  // Group rects into visual lines based on vertical overlap / center alignment
-  const sortedByY = [...rects].sort((a, b) => a.y - b.y || a.x - b.x);
-  const lines: NormalizedRect[][] = [];
+  // Process taller base glyphs before tiny superscripts/subscripts so line bands anchor accurately
+  const sorted = [...rects].sort(
+    (a, b) => a.y - b.y || b.height - a.height || a.x - b.x,
+  );
+  const lines: LineBucket[] = [];
 
-  for (const r of sortedByY) {
-    let placed = false;
-    const rCenterY = r.y + r.height / 2;
+  for (const r of sorted) {
+    const rBottom = r.y + r.height;
+    const rCenterY = (r.y + rBottom) / 2;
+
+    let bestLine: LineBucket | null = null;
+    let bestScore = Infinity;
 
     for (const line of lines) {
-      const anchor = line[0];
-      const aBottom = anchor.y + anchor.height;
-      const rBottom = r.y + r.height;
-      const overlapY = Math.min(aBottom, rBottom) - Math.max(anchor.y, r.y);
-      const minH = Math.min(anchor.height, r.height);
-      const anchorCenterY = anchor.y + anchor.height / 2;
+      const lineCenterY = (line.top + line.bottom) / 2;
+      const overlapY = Math.min(line.bottom, rBottom) - Math.max(line.top, r.y);
+      const minH = Math.min(line.maxHeight, r.height);
+      const isSmallMathGlyph = r.height <= line.maxHeight * 0.78;
 
-      const verticallyAligned =
-        overlapY >= minH * 0.4 ||
-        Math.abs(rCenterY - anchorCenterY) <= Math.max(anchor.height, r.height) * 0.55;
+      // Normal same-line vertical overlap OR inline sub/superscript envelope (^nP_r / ^nC_r)
+      const normalOverlap = overlapY >= minH * 0.38;
+      const subSupEnvelope =
+        isSmallMathGlyph &&
+        r.y >= line.top - line.maxHeight * 0.38 &&
+        rBottom <= line.bottom + line.maxHeight * 0.38;
 
-      if (verticallyAligned) {
-        line.push(r);
-        placed = true;
-        break;
+      if (normalOverlap || subSupEnvelope) {
+        const dist = Math.abs(rCenterY - lineCenterY);
+        if (dist < bestScore) {
+          bestScore = dist;
+          bestLine = line;
+        }
       }
     }
 
-    if (!placed) {
-      lines.push([r]);
+    if (bestLine) {
+      bestLine.rects.push(r);
+      // Only expand vertical band cautiously so stacked fractions don't merge adjacent lines
+      if (r.height >= bestLine.maxHeight * 0.72) {
+        bestLine.top = Math.min(bestLine.top, r.y);
+        bestLine.bottom = Math.max(bestLine.bottom, rBottom);
+        bestLine.maxHeight = Math.max(bestLine.maxHeight, r.height);
+      }
+    } else {
+      lines.push({
+        top: r.y,
+        bottom: rBottom,
+        maxHeight: r.height,
+        rects: [r],
+      });
     }
   }
 
   const merged: NormalizedRect[] = [];
 
   for (const line of lines) {
-    line.sort((a, b) => a.x - b.x);
-    let current = { ...line[0] };
+    line.rects.sort((a, b) => a.x - b.x);
+    // Font-height-relative gap: shrinks automatically on dense A3 multi-column sheets!
+    const maxSameLineGap = Math.min(
+      0.018,
+      Math.max(0.0045, line.maxHeight * 1.15),
+    );
 
-    for (let i = 1; i < line.length; i += 1) {
-      const next = line[i];
+    let current = { ...line.rects[0] };
+
+    for (let i = 1; i < line.rects.length; i += 1) {
+      const next = line.rects[i];
       const currRight = current.x + current.width;
       const nextRight = next.x + next.width;
 
-      if (next.x <= currRight + MAX_SAME_LINE_GAP_NORM) {
+      if (next.x <= currRight + maxSameLineGap) {
+        const minX = Math.min(current.x, next.x);
         const minY = Math.min(current.y, next.y);
+        const maxRight = Math.max(currRight, nextRight);
         const maxBottom = Math.max(
           current.y + current.height,
           next.y + next.height,
         );
-        const maxRight = Math.max(currRight, nextRight);
 
         current = {
-          x: roundNorm(Math.min(current.x, next.x)),
+          x: roundNorm(minX),
           y: roundNorm(minY),
-          width: roundNorm(maxRight - Math.min(current.x, next.x)),
+          width: roundNorm(maxRight - minX),
           height: roundNorm(maxBottom - minY),
         };
       } else {
@@ -169,14 +202,6 @@ function coalesceSameLineRectsWithinSelection(
   return merged;
 }
 
-/**
- * Converts browser DOM selection rects into clean normalized [0.0, 1.0] page coordinates
- * relative to the page container's bounding box.
- *
- * ANTI-MERGE INVARIANT:
- * - Coalesces fragmented glyph/italic/math rects ONLY within a SINGLE selection event.
- * - NEVER merges, unions, or consolidates rects across separate annotations.
- */
 export function domRectsToNormalized(
   rects: readonly RectLike[],
   pageRect: RectLike,
@@ -270,7 +295,7 @@ export function normalizedRectToPdfPoints(
 export function pointInNormalizedRect(
   point: NormalizedPoint,
   rect: NormalizedRect,
-  padding = 0.002,
+  padding = 0.004,
 ): boolean {
   return (
     point.x >= rect.x - padding &&
@@ -283,6 +308,7 @@ export function pointInNormalizedRect(
 export function hitTestHighlightAnnotations(
   point: NormalizedPoint,
   pageAnnotations: readonly AnnotationRecord[],
+  padding = 0.004,
 ): AnnotationRecord | null {
   for (let i = pageAnnotations.length - 1; i >= 0; i -= 1) {
     const ann = pageAnnotations[i];
@@ -291,7 +317,7 @@ export function hitTestHighlightAnnotations(
     }
 
     for (const rect of ann.payload.rects) {
-      if (pointInNormalizedRect(point, rect)) {
+      if (pointInNormalizedRect(point, rect, padding)) {
         return ann;
       }
     }

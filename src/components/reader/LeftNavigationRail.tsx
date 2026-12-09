@@ -225,7 +225,7 @@ export function LeftNavigationRail({
     <aside
       aria-label="Document Navigation"
       className={cn(
-        'z-30 flex h-full w-64 shrink-0 flex-col border-r transition-colors',
+        'fixed inset-y-12 left-0 z-40 flex w-64 shrink-0 flex-col border-r shadow-2xl transition-colors animate-in slide-in-from-left-4 duration-200 md:static md:inset-auto md:z-30 md:h-full md:shadow-none md:animate-none',
         theme.rail,
       )}
     >

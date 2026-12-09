@@ -2,12 +2,14 @@ import { create } from 'zustand';
 import {
   HIGHLIGHT_SWATCHES,
   type ReaderTool,
+  type TextMarkupStyle,
   type ThemeMode,
 } from '@/types/domain';
 
 interface ReaderState {
   activeDocumentId: string | null;
   activeTool: ReaderTool;
+  activeMarkupStyle: TextMarkupStyle;
   activeHighlightColor: string;
   activeInkColor: string;
   activeInkWidth: number;
@@ -22,6 +24,7 @@ interface ReaderState {
 
   setActiveDocumentId: (docId: string | null) => void;
   setActiveTool: (tool: ReaderTool) => void;
+  setActiveMarkupStyle: (style: TextMarkupStyle) => void;
   setActiveHighlightColor: (hex: string) => void;
   setActiveInkColor: (hex: string) => void;
   setActiveInkWidth: (width: number) => void;
@@ -38,6 +41,7 @@ interface ReaderState {
 export const useReaderStore = create<ReaderState>((set) => ({
   activeDocumentId: null,
   activeTool: 'select',
+  activeMarkupStyle: 'highlight',
   activeHighlightColor: HIGHLIGHT_SWATCHES[0].hex,
   activeInkColor: '#38bdf8',
   activeInkWidth: 0.0045,
@@ -53,6 +57,7 @@ export const useReaderStore = create<ReaderState>((set) => ({
   setActiveDocumentId: (docId) =>
     set({ activeDocumentId: docId, selectedAnnotationId: null }),
   setActiveTool: (tool) => set({ activeTool: tool }),
+  setActiveMarkupStyle: (style) => set({ activeMarkupStyle: style }),
   setActiveHighlightColor: (hex) => set({ activeHighlightColor: hex }),
   setActiveInkColor: (hex) => set({ activeInkColor: hex }),
   setActiveInkWidth: (width) => set({ activeInkWidth: width }),

@@ -272,7 +272,7 @@ export function MarginNotesDrawer({
       aria-label="Margin Notes Inspector"
       data-testid="margin-notes-drawer"
       className={cn(
-        'z-30 flex h-full w-80 shrink-0 flex-col border-l transition-colors sm:w-96',
+        'fixed inset-y-12 right-0 z-40 flex w-[88vw] max-w-sm shrink-0 flex-col border-l shadow-2xl transition-colors animate-in slide-in-from-right-4 duration-200 md:static md:inset-auto md:z-30 md:h-full md:w-80 md:shadow-none md:animate-none lg:w-96',
         theme.rail,
       )}
     >

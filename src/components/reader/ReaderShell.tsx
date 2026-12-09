@@ -33,6 +33,7 @@ import {
   scheduleSyncFlush,
   syncDocumentAndSubscribeRealtime,
 } from '@/lib/db/syncEngine';
+import { useIsTouchDevice } from '@/lib/hooks/useIsTouchDevice';
 import { ensureDemoSeeded } from '@/lib/pdf/demoPdfGenerator';
 import { ingestStudyImage } from '@/lib/pdf/imagePipeline';
 import {
@@ -77,6 +78,7 @@ export function ReaderShell({
   targetAnnotationId = null,
 }: ReaderShellProps) {
   const appMode = getAppMode();
+  const isTouchDevice = useIsTouchDevice();
   const viewportRef = useRef<VirtualPdfViewportHandle | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const hoveredPageRef = useRef<{ pageNumber: number; aspectRatio: number }>({
@@ -103,6 +105,7 @@ export function ReaderShell({
 
   const {
     activeTool,
+    activeMarkupStyle,
     activeHighlightColor,
     activeInkColor,
     activeInkWidth,
@@ -115,6 +118,7 @@ export function ReaderShell({
     notesDrawerOpen,
     setActiveDocumentId,
     setActiveTool,
+    setActiveMarkupStyle,
     setActiveHighlightColor,
     setActiveInkColor,
     setActiveInkWidth,
@@ -435,6 +439,25 @@ export function ReaderShell({
     ],
   );
 
+  const handleDropImageFile = useCallback(
+    (
+      page: number,
+      file: File,
+      aspect: number,
+      dropPt?: NormalizedPoint,
+    ) => {
+      void handleInsertImageOnPage(page, file, aspect, dropPt);
+    },
+    [handleInsertImageOnPage],
+  );
+
+  const handleHoverPage = useCallback(
+    (pageNumber: number, aspectRatio: number) => {
+      hoveredPageRef.current = { pageNumber, aspectRatio };
+    },
+    [],
+  );
+
   // Global Ctrl/Cmd + V image paste anywhere in the reader
   useEffect(() => {
     if (status !== 'ready') return;
@@ -470,6 +493,7 @@ export function ReaderShell({
   }, []);
 
   const handleScrollActivity = useCallback(() => {
+    if (isTouchDevice) return;
     if (!toolbarHoveredRef.current) {
       setToolbarTucked(true);
     }
@@ -479,7 +503,7 @@ export function ReaderShell({
     tuckTimerRef.current = setTimeout(() => {
       setToolbarTucked(false);
     }, 1100);
-  }, []);
+  }, [isTouchDevice]);
 
   const handlePageChange = useCallback(
     (pageNumber: number, scrollRatio: number) => {
@@ -567,6 +591,13 @@ export function ReaderShell({
         setActiveTool('select');
       } else if (key === 'h') {
         setActiveTool('highlight');
+        setActiveMarkupStyle('highlight');
+      } else if (key === 'u') {
+        setActiveTool('highlight');
+        setActiveMarkupStyle('underline');
+      } else if (key === 's') {
+        setActiveTool('highlight');
+        setActiveMarkupStyle('strikethrough');
       } else if (key === 'p') {
         setActiveTool('pen');
       } else if (key === 'e') {
@@ -601,6 +632,7 @@ export function ReaderShell({
     handleColorShortcutOrPick,
     handleTriggerImagePicker,
     handleZoomChange,
+    setActiveMarkupStyle,
     setActiveTool,
     setSelectedAnnotationId,
     softDeleteAnnotation,
@@ -614,7 +646,7 @@ export function ReaderShell({
     <div
       data-reader-theme={themeMode}
       className={cn(
-        'flex h-screen w-screen flex-col overflow-hidden transition-colors duration-200',
+        'flex h-[100dvh] w-full flex-col overflow-hidden transition-colors duration-200',
         theme.shellBg,
       )}
     >
@@ -762,19 +794,18 @@ export function ReaderShell({
               zoomLevel={zoomLevel}
               themeMode={themeMode}
               activeTool={activeTool}
+              activeMarkupStyle={activeMarkupStyle}
               activeHighlightColor={activeHighlightColor}
               activeInkColor={activeInkColor}
               activeInkWidth={activeInkWidth}
               selectedAnnotationId={selectedAnnotationId}
               initialPage={initialPage}
+              isTouchDevice={isTouchDevice}
               onSelectAnnotation={setSelectedAnnotationId}
               onOpenNoteDrawer={handleOpenNoteDrawerForAnnotation}
-              onDropImageFile={(page, file, aspect, dropPt) => {
-                void handleInsertImageOnPage(page, file, aspect, dropPt);
-              }}
-              onHoverPage={(pageNumber, aspectRatio) => {
-                hoveredPageRef.current = { pageNumber, aspectRatio };
-              }}
+              onChangeMarkupStyle={setActiveMarkupStyle}
+              onDropImageFile={handleDropImageFile}
+              onHoverPage={handleHoverPage}
               onPageChange={handlePageChange}
               onZoomChange={handleZoomChange}
               onUserScrollActivity={handleScrollActivity}
@@ -799,6 +830,7 @@ export function ReaderShell({
       {status === 'ready' && (
         <FloatingToolbar
           activeTool={activeTool}
+          activeMarkupStyle={activeMarkupStyle}
           activeHighlightColor={activeHighlightColor}
           activeInkColor={activeInkColor}
           activeInkWidth={activeInkWidth}
@@ -809,7 +841,9 @@ export function ReaderShell({
           leftRailOpen={leftRailOpen}
           notesDrawerOpen={notesDrawerOpen}
           autoTucked={toolbarTucked}
+          isTouchDevice={isTouchDevice}
           onSelectTool={setActiveTool}
+          onSelectMarkupStyle={setActiveMarkupStyle}
           onTriggerImagePicker={handleTriggerImagePicker}
           onSelectHighlightColor={handleColorShortcutOrPick}
           onSelectInkColor={setActiveInkColor}

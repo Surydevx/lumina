@@ -30,6 +30,7 @@ export interface OutlineNode {
 export const PDF_VIRTUAL_OVERSCAN = 2;
 export const PDF_PAGE_GAP_PX = 24;
 export const MAX_RENDER_DPR = 2;
+export const MAX_CANVAS_PIXELS = 2_200_000;
 
 let cachedPdfJs: PdfJsLib | null = null;
 
@@ -94,7 +95,7 @@ export function computePageMetrics(params: {
     nativeHeight,
     viewportWidth,
     zoomLevel,
-    horizontalPadding = 48,
+    horizontalPadding = viewportWidth < 640 ? 16 : 48,
     maxBaseWidth = 880,
   } = params;
 
@@ -102,7 +103,7 @@ export function computePageMetrics(params: {
   const safeNativeH = Math.max(1, nativeHeight);
   const safeZoom = Math.min(3.0, Math.max(0.5, zoomLevel));
 
-  const availableWidth = Math.max(280, viewportWidth - horizontalPadding);
+  const availableWidth = Math.max(260, viewportWidth - horizontalPadding);
   const baseWidth = Math.min(availableWidth, maxBaseWidth);
   const baseScale = baseWidth / safeNativeW;
   const scale = baseScale * safeZoom;

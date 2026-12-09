@@ -5,6 +5,7 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useRef,
   useState,
 } from 'react';
@@ -17,7 +18,12 @@ import {
   type PageNativeSize,
 } from '@/lib/pdf/pdfWorker';
 import { PdfPageCanvas } from '@/components/reader/PdfPageCanvas';
-import type { NormalizedPoint, ReaderTool, ThemeMode } from '@/types/domain';
+import type {
+  NormalizedPoint,
+  ReaderTool,
+  TextMarkupStyle,
+  ThemeMode,
+} from '@/types/domain';
 
 export interface VirtualPdfViewportHandle {
   scrollToPage: (pageNumber: number) => void;
@@ -33,12 +39,15 @@ interface VirtualPdfViewportProps {
   zoomLevel: number;
   themeMode: ThemeMode;
   activeTool: ReaderTool;
+  activeMarkupStyle: TextMarkupStyle;
   activeHighlightColor: string;
   activeInkColor: string;
   activeInkWidth: number;
   selectedAnnotationId: string | null;
+  isTouchDevice: boolean;
   initialPage?: number;
   onSelectAnnotation: (annotationId: string | null) => void;
+  onChangeMarkupStyle: (style: TextMarkupStyle) => void;
   onOpenNoteDrawer: (annotationId: string) => void;
   onDropImageFile: (
     pageNumber: number,
@@ -64,12 +73,15 @@ export const VirtualPdfViewport = forwardRef<
     zoomLevel,
     themeMode,
     activeTool,
+    activeMarkupStyle,
     activeHighlightColor,
     activeInkColor,
     activeInkWidth,
     selectedAnnotationId,
+    isTouchDevice,
     initialPage = 1,
     onSelectAnnotation,
+    onChangeMarkupStyle,
     onOpenNoteDrawer,
     onDropImageFile,
     onHoverPage,
@@ -80,33 +92,26 @@ export const VirtualPdfViewport = forwardRef<
   ref,
 ) {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const [viewportWidth, setViewportWidth] = useState<number>(960);
+  const [viewportWidth, setViewportWidth] = useState<number | null>(null);
 
-  const pageSizesRef = useRef(new Map<number, PageNativeSize>());
+  const pageSizesRef = useRef<Map<number, PageNativeSize>>(new Map());
   const [, setSizeRevision] = useState(0);
 
   const prevZoomRef = useRef(zoomLevel);
-  const zoomRef = useRef(zoomLevel);
-  const lastDocIdRef = useRef(documentId);
   const initialScrollAppliedRef = useRef(false);
 
-  useEffect(() => {
-    zoomRef.current = zoomLevel;
-  }, [zoomLevel]);
-
-  useEffect(() => {
-    if (lastDocIdRef.current !== documentId) {
-      lastDocIdRef.current = documentId;
-      pageSizesRef.current.clear();
-      initialScrollAppliedRef.current = false;
+  // Measure real width synchronously BEFORE first PDF canvas paints (eliminates double-render on mobile!)
+  useLayoutEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    if (el.clientWidth > 0) {
+      setViewportWidth(el.clientWidth);
     }
-  }, [documentId]);
+  }, []);
 
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
-
-    setViewportWidth(el.clientWidth || 960);
 
     const observer = new ResizeObserver((entries) => {
       const entry = entries[0];
@@ -114,7 +119,7 @@ export const VirtualPdfViewport = forwardRef<
       const nextWidth = Math.round(entry.contentRect.width);
       if (nextWidth > 0) {
         setViewportWidth((prev) =>
-          Math.abs(prev - nextWidth) > 2 ? nextWidth : prev,
+          prev === null || Math.abs(prev - nextWidth) > 4 ? nextWidth : prev,
         );
       }
     });
@@ -123,6 +128,8 @@ export const VirtualPdfViewport = forwardRef<
     return () => observer.disconnect();
   }, []);
 
+  const measuredWidth = viewportWidth ?? 390;
+
   const getMetricsForIndex = useCallback(
     (index: number) => {
       const pageNumber = index + 1;
@@ -130,11 +137,11 @@ export const VirtualPdfViewport = forwardRef<
       return computePageMetrics({
         nativeWidth: native.width,
         nativeHeight: native.height,
-        viewportWidth,
+        viewportWidth: measuredWidth,
         zoomLevel,
       });
     },
-    [defaultPageSize, viewportWidth, zoomLevel],
+    [defaultPageSize, measuredWidth, zoomLevel],
   );
 
   const virtualizer = useVirtualizer({
@@ -159,25 +166,24 @@ export const VirtualPdfViewport = forwardRef<
     virtualizer.measure();
 
     if (zoomChanged) {
-      const rafId = requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
         const nextScrollable = Math.max(0, el.scrollHeight - el.clientHeight);
         el.scrollTop = ratioBefore * nextScrollable;
       });
-      return () => cancelAnimationFrame(rafId);
     }
-  }, [zoomLevel, viewportWidth, virtualizer]);
+  }, [zoomLevel, measuredWidth, virtualizer]);
 
   useEffect(() => {
-    if (initialScrollAppliedRef.current) return;
+    if (initialScrollAppliedRef.current || viewportWidth === null) return;
     if (initialPage > 1 && initialPage <= pdfDoc.numPages) {
       initialScrollAppliedRef.current = true;
-      const rafId = requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
         virtualizer.scrollToIndex(initialPage - 1, { align: 'start' });
       });
-      return () => cancelAnimationFrame(rafId);
+    } else {
+      initialScrollAppliedRef.current = true;
     }
-    initialScrollAppliedRef.current = true;
-  }, [documentId, initialPage, pdfDoc.numPages, virtualizer]);
+  }, [initialPage, pdfDoc.numPages, viewportWidth, virtualizer]);
 
   const handleMeasureNativeSize = useCallback(
     (pageNumber: number, size: PageNativeSize) => {
@@ -238,17 +244,14 @@ export const VirtualPdfViewport = forwardRef<
       if (!event.ctrlKey && !event.metaKey) return;
       event.preventDefault();
       const delta = event.deltaY < 0 ? 0.1 : -0.1;
-      const next = Math.min(
-        3.0,
-        Math.max(0.5, Number((zoomRef.current + delta).toFixed(2))),
+      onZoomChange(
+        Math.min(3.0, Math.max(0.5, Number((zoomLevel + delta).toFixed(2)))),
       );
-      zoomRef.current = next;
-      onZoomChange(next);
     };
 
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, [onZoomChange]);
+  }, [onZoomChange, zoomLevel]);
 
   useImperativeHandle(
     ref,
@@ -280,57 +283,62 @@ export const VirtualPdfViewport = forwardRef<
       ref={scrollContainerRef}
       onScroll={handleScroll}
       onClick={(e) => {
-        if (e.target instanceof Element && !e.target.closest('[data-page-number]')) {
+        if (e.target === e.currentTarget) {
           onSelectAnnotation(null);
         }
       }}
       data-testid="virtual-pdf-viewport"
-      className="relative h-full w-full flex-1 select-none overflow-auto"
+      className="relative h-full w-full flex-1 select-none overflow-auto overscroll-contain"
     >
-      <div
-        className="relative mx-auto w-full pb-28 pt-6"
-        style={{
-          height: `${virtualizer.getTotalSize() + 120}px`,
-        }}
-      >
-        {virtualItems.map((virtualRow) => {
-          const pageNumber = virtualRow.index + 1;
-          const metrics = getMetricsForIndex(virtualRow.index);
+      {viewportWidth !== null && (
+        <div
+          className="relative mx-auto w-full pb-36 pt-4 sm:pt-6"
+          style={{
+            height: `${virtualizer.getTotalSize() + 148}px`,
+          }}
+        >
+          {virtualItems.map((virtualRow) => {
+            const pageNumber = virtualRow.index + 1;
+            const metrics = getMetricsForIndex(virtualRow.index);
 
-          return (
-            <div
-              key={virtualRow.key}
-              data-index={virtualRow.index}
-              className="absolute left-0 top-0 min-w-full w-max px-6"
-              style={{
-                height: `${virtualRow.size}px`,
-                transform: `translateY(${virtualRow.start + 24}px)`,
-              }}
-            >
-              <PdfPageCanvas
-                documentId={documentId}
-                userId={userId}
-                pdfDoc={pdfDoc}
-                pageNumber={pageNumber}
-                cssWidth={metrics.cssWidth}
-                cssHeight={metrics.cssHeight}
-                scale={metrics.scale}
-                themeMode={themeMode}
-                activeTool={activeTool}
-                activeHighlightColor={activeHighlightColor}
-                activeInkColor={activeInkColor}
-                activeInkWidth={activeInkWidth}
-                selectedAnnotationId={selectedAnnotationId}
-                onSelectAnnotation={onSelectAnnotation}
-                onOpenNoteDrawer={onOpenNoteDrawer}
-                onDropImageFile={onDropImageFile}
-                onHoverPage={onHoverPage}
-                onMeasureNativeSize={handleMeasureNativeSize}
-              />
-            </div>
-          );
-        })}
-      </div>
+            return (
+              <div
+                key={virtualRow.key}
+                data-index={virtualRow.index}
+                className="absolute left-0 top-0 flex w-full justify-center px-2 sm:px-6"
+                style={{
+                  height: `${virtualRow.size}px`,
+                  transform: `translateY(${virtualRow.start + 16}px)`,
+                }}
+              >
+                <PdfPageCanvas
+                  documentId={documentId}
+                  userId={userId}
+                  pdfDoc={pdfDoc}
+                  pageNumber={pageNumber}
+                  cssWidth={metrics.cssWidth}
+                  cssHeight={metrics.cssHeight}
+                  scale={metrics.scale}
+                  themeMode={themeMode}
+                  activeTool={activeTool}
+                  activeMarkupStyle={activeMarkupStyle}
+                  activeHighlightColor={activeHighlightColor}
+                  activeInkColor={activeInkColor}
+                  activeInkWidth={activeInkWidth}
+                  selectedAnnotationId={selectedAnnotationId}
+                  isTouchDevice={isTouchDevice}
+                  onSelectAnnotation={onSelectAnnotation}
+                  onChangeMarkupStyle={onChangeMarkupStyle}
+                  onOpenNoteDrawer={onOpenNoteDrawer}
+                  onDropImageFile={onDropImageFile}
+                  onHoverPage={onHoverPage}
+                  onMeasureNativeSize={handleMeasureNativeSize}
+                />
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 });

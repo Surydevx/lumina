@@ -371,18 +371,38 @@ export async function exportAnnotatedPdfBytes(params: {
 
       const { width: pageW, height: pageH } = page.getSize();
       const fillColor = hexToPdfRgb(ann.color);
+      const markupStyle = ann.payload.style ?? 'highlight';
 
       for (const rect of ann.payload.rects) {
         const pt = normalizedRectToPdfPoints(rect, pageW, pageH);
-        page.drawRectangle({
-          x: pt.x,
-          y: pt.y,
-          width: pt.width,
-          height: pt.height,
-          color: fillColor,
-          opacity: 0.34,
-          borderWidth: 0,
-        });
+        if (markupStyle === 'underline') {
+          page.drawLine({
+            start: { x: pt.x, y: pt.y + 1 },
+            end: { x: pt.x + pt.width, y: pt.y + 1 },
+            thickness: 1.5,
+            color: fillColor,
+            opacity: 0.92,
+          });
+        } else if (markupStyle === 'strikethrough') {
+          const midY = pt.y + pt.height * 0.48;
+          page.drawLine({
+            start: { x: pt.x, y: midY },
+            end: { x: pt.x + pt.width, y: midY },
+            thickness: 1.5,
+            color: fillColor,
+            opacity: 0.92,
+          });
+        } else {
+          page.drawRectangle({
+            x: pt.x,
+            y: pt.y,
+            width: pt.width,
+            height: pt.height,
+            color: fillColor,
+            opacity: 0.34,
+            borderWidth: 0,
+          });
+        }
       }
       highlightsDrawn += 1;
     }

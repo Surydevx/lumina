@@ -2,6 +2,8 @@ export type ThemeMode = 'dark' | 'light' | 'sepia';
 
 export type ReaderTool = 'select' | 'highlight' | 'pen' | 'eraser' | 'image';
 
+export type TextMarkupStyle = 'highlight' | 'underline' | 'strikethrough';
+
 export type AnnotationType = 'highlight' | 'image' | 'ink' | 'note';
 
 export interface HighlightSwatch {
@@ -20,13 +22,24 @@ export const HIGHLIGHT_SWATCHES: readonly HighlightSwatch[] = [
   { id: 'orange', name: 'Orange', hex: '#fb923c', shortcut: '6' },
 ] as const;
 
+export const MODERN_PALETTE_SWATCHES: readonly string[] = [
+  '#fde047', // Sun Yellow
+  '#4ade80', // Emerald
+  '#38bdf8', // Sky
+  '#f472b6', // Rose Pink
+  '#c084fc', // Lavender
+  '#fb923c', // Tangerine
+  '#f87171', // Coral Red
+  '#2dd4bf', // Teal
+  '#818cf8', // Indigo
+  '#a3e635', // Lime
+  '#facc15', // Amber
+  '#e4e4e7', // Silver
+] as const;
+
 export const LOCAL_DEMO_USER_ID = '00000000-0000-4000-8000-000000000001';
 export const LOCAL_DEMO_DOC_ID = '11111111-1111-4111-8111-111111111111';
 
-/**
- * Normalized rectangle relative to native PDF page dimensions [0.0, 1.0].
- * Origin (0, 0) is top-left of the page.
- */
 export interface NormalizedRect {
   x: number;
   y: number;
@@ -39,11 +52,12 @@ export interface NormalizedPoint {
   y: number;
 }
 
-/** Normalized freehand point tuple: [x (0..1), y (0..1), pressure (0..1)] */
 export type InkPoint = [number, number, number];
 
 export interface HighlightPayload {
   kind: 'highlight';
+  /** Defaults to 'highlight' for backwards compatibility */
+  style?: TextMarkupStyle;
   rects: NormalizedRect[];
 }
 
@@ -59,7 +73,7 @@ export interface ImagePayload {
 export interface InkPayload {
   kind: 'ink';
   points: InkPoint[];
-  strokeWidth: number; // Normalized relative to page width (e.g. 0.004)
+  strokeWidth: number;
   opacity: number;
 }
 
@@ -75,12 +89,12 @@ export type AnnotationPayload =
   | NotePayload;
 
 export interface AnnotationRecord {
-  id: string; // Immutable crypto.randomUUID()
+  id: string;
   documentId: string;
   userId: string;
-  pageNumber: number; // 1-indexed
+  pageNumber: number;
   type: AnnotationType;
-  color: string; // Hex color (e.g. '#fde047')
+  color: string;
   quoteText: string | null;
   noteMarkdown: string | null;
   payload: AnnotationPayload;
@@ -110,8 +124,8 @@ export interface ReadingStateRecord {
   documentId: string;
   userId: string;
   currentPage: number;
-  scrollRatio: number; // [0.0, 1.0]
-  zoomLevel: number; // e.g. 1.0
+  scrollRatio: number;
+  zoomLevel: number;
   themeMode: ThemeMode;
   updatedAt: string;
 }
