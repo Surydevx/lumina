@@ -138,6 +138,26 @@ export function buildPdfCompatibleInkPath(params: {
   return d;
 }
 
+async function readBlobAsUint8Array(blob: Blob): Promise<Uint8Array> {
+  if (typeof blob.arrayBuffer === 'function') {
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+
+  return new Promise<Uint8Array>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (reader.result instanceof ArrayBuffer) {
+        resolve(new Uint8Array(reader.result));
+      } else {
+        reject(new Error('Failed to read Blob as ArrayBuffer.'));
+      }
+    };
+    reader.onerror = () =>
+      reject(reader.error ?? new Error('FileReader failed to read Blob.'));
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
 function isPngBytes(bytes: Uint8Array): boolean {
   return (
     bytes.length >= 8 &&
@@ -205,7 +225,7 @@ async function transcodeBlobToPngBytes(blob: Blob): Promise<Uint8Array | null> {
       canvas.toBlob((out) => resolve(out), 'image/png'),
     );
     if (!pngBlob) return null;
-    return new Uint8Array(await pngBlob.arrayBuffer());
+    return readBlobAsUint8Array(pngBlob);
   } catch {
     return null;
   } finally {
@@ -284,7 +304,7 @@ export async function loadImmutableSourcePdfBytes(params: {
   if (params.localPdfBlobKey) {
     const localRec = await db.localBlobs.get(params.localPdfBlobKey);
     if (localRec) {
-      return new Uint8Array(await localRec.blob.arrayBuffer());
+      return readBlobAsUint8Array(localRec.blob);
     }
   }
 
@@ -379,7 +399,7 @@ export async function exportAnnotatedPdfBytes(params: {
       const blob = await resolveImage(ann);
       if (!blob) continue;
 
-      const rawBytes = new Uint8Array(await blob.arrayBuffer());
+      const rawBytes = await readBlobAsUint8Array(blob);
       let embedded = null;
 
       if (isPngBytes(rawBytes) || blob.type === 'image/png') {

@@ -25,8 +25,11 @@ export interface PdfPointRect {
   height: number;
 }
 
-const MIN_NORM_SIZE = 0.0005;
-const INTRA_SELECTION_DUPLICATE_EPS = 0.0005;
+const MIN_NORM_WIDTH = 0.0012;
+const MIN_NORM_HEIGHT = 0.003;
+const MAX_SINGLE_GLYPH_HEIGHT = 0.14;
+/** Horizontal gap threshold (~2.4% of page width): bridges spaces/italics/math without bridging 2-column gaps */
+const MAX_SAME_LINE_GAP_NORM = 0.024;
 
 export function clamp01(value: number): number {
   if (!Number.isFinite(value)) return 0;
@@ -40,11 +43,138 @@ function roundNorm(value: number): number {
 }
 
 /**
- * Converts browser DOM selection rects into normalized [0.0, 1.0] page coordinates
+ * Extracts client rects strictly from intersected leaf Text nodes inside a DOM Range.
+ * Prevents pdf.js `.markedContent` wrapper spans & empty whitespace/br nodes from
+ * emitting overlapping duplicate boxes (especially in LaTeX / math PDFs).
+ */
+export function getLeafTextClientRects(range: Range): DOMRect[] {
+  if (range.collapsed) return [];
+
+  // Fast path: selection inside a single text node
+  if (
+    range.startContainer === range.endContainer &&
+    range.startContainer.nodeType === Node.TEXT_NODE
+  ) {
+    const text = range.startContainer.nodeValue ?? '';
+    const slice = text.slice(range.startOffset, range.endOffset);
+    if (slice.trim().length === 0) return [];
+    return Array.from(range.getClientRects());
+  }
+
+  const root = range.commonAncestorContainer;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const rects: DOMRect[] = [];
+
+  let node = walker.nextNode();
+  while (node) {
+    if (node.nodeType === Node.TEXT_NODE && range.intersectsNode(node)) {
+      const value = node.nodeValue ?? '';
+      const start = node === range.startContainer ? range.startOffset : 0;
+      const end =
+        node === range.endContainer ? range.endOffset : value.length;
+
+      if (end > start && value.slice(start, end).trim().length > 0) {
+        const subRange = document.createRange();
+        subRange.setStart(node, start);
+        subRange.setEnd(node, end);
+        for (const r of Array.from(subRange.getClientRects())) {
+          if (r.width > 0.5 && r.height > 1) {
+            rects.push(r);
+          }
+        }
+      }
+    }
+    node = walker.nextNode();
+  }
+
+  return rects.length > 0 ? rects : Array.from(range.getClientRects());
+}
+
+/**
+ * Coalesces fragmented glyph/italic/math rects that belong to the SAME visual
+ * line within ONE single selection event, without ever merging different annotations
+ * or bridging across multi-column gutters.
+ */
+function coalesceSameLineRectsWithinSelection(
+  rects: NormalizedRect[],
+): NormalizedRect[] {
+  if (rects.length <= 1) return rects;
+
+  // Group rects into visual lines based on vertical overlap / center alignment
+  const sortedByY = [...rects].sort((a, b) => a.y - b.y || a.x - b.x);
+  const lines: NormalizedRect[][] = [];
+
+  for (const r of sortedByY) {
+    let placed = false;
+    const rCenterY = r.y + r.height / 2;
+
+    for (const line of lines) {
+      const anchor = line[0];
+      const aBottom = anchor.y + anchor.height;
+      const rBottom = r.y + r.height;
+      const overlapY = Math.min(aBottom, rBottom) - Math.max(anchor.y, r.y);
+      const minH = Math.min(anchor.height, r.height);
+      const anchorCenterY = anchor.y + anchor.height / 2;
+
+      const verticallyAligned =
+        overlapY >= minH * 0.4 ||
+        Math.abs(rCenterY - anchorCenterY) <= Math.max(anchor.height, r.height) * 0.55;
+
+      if (verticallyAligned) {
+        line.push(r);
+        placed = true;
+        break;
+      }
+    }
+
+    if (!placed) {
+      lines.push([r]);
+    }
+  }
+
+  const merged: NormalizedRect[] = [];
+
+  for (const line of lines) {
+    line.sort((a, b) => a.x - b.x);
+    let current = { ...line[0] };
+
+    for (let i = 1; i < line.length; i += 1) {
+      const next = line[i];
+      const currRight = current.x + current.width;
+      const nextRight = next.x + next.width;
+
+      if (next.x <= currRight + MAX_SAME_LINE_GAP_NORM) {
+        const minY = Math.min(current.y, next.y);
+        const maxBottom = Math.max(
+          current.y + current.height,
+          next.y + next.height,
+        );
+        const maxRight = Math.max(currRight, nextRight);
+
+        current = {
+          x: roundNorm(Math.min(current.x, next.x)),
+          y: roundNorm(minY),
+          width: roundNorm(maxRight - Math.min(current.x, next.x)),
+          height: roundNorm(maxBottom - minY),
+        };
+      } else {
+        merged.push(current);
+        current = { ...next };
+      }
+    }
+
+    merged.push(current);
+  }
+
+  return merged;
+}
+
+/**
+ * Converts browser DOM selection rects into clean normalized [0.0, 1.0] page coordinates
  * relative to the page container's bounding box.
  *
  * ANTI-MERGE INVARIANT:
- * - Deduplicates ONLY identical nested-span duplicates within a SINGLE selection event.
+ * - Coalesces fragmented glyph/italic/math rects ONLY within a SINGLE selection event.
  * - NEVER merges, unions, or consolidates rects across separate annotations.
  */
 export function domRectsToNormalized(
@@ -57,12 +187,11 @@ export function domRectsToNormalized(
 
   const pageRight = pageRect.left + pageRect.width;
   const pageBottom = pageRect.top + pageRect.height;
-  const normalized: NormalizedRect[] = [];
+  const raw: NormalizedRect[] = [];
 
   for (const r of rects) {
     if (r.width <= 0 || r.height <= 0) continue;
 
-    // Intersect candidate rect with this page's bounding box
     const interLeft = Math.max(r.left, pageRect.left);
     const interTop = Math.max(r.top, pageRect.top);
     const interRight = Math.min(r.left + r.width, pageRight);
@@ -77,29 +206,20 @@ export function domRectsToNormalized(
     const width = roundNorm(x2 - x);
     const height = roundNorm(y2 - y);
 
-    if (width < MIN_NORM_SIZE || height < MIN_NORM_SIZE) continue;
-
-    // Skip exact duplicate rects emitted by nested text spans in the same Range
-    const isExactDuplicate = normalized.some(
-      (existing) =>
-        Math.abs(existing.x - x) < INTRA_SELECTION_DUPLICATE_EPS &&
-        Math.abs(existing.y - y) < INTRA_SELECTION_DUPLICATE_EPS &&
-        Math.abs(existing.width - width) < INTRA_SELECTION_DUPLICATE_EPS &&
-        Math.abs(existing.height - height) < INTRA_SELECTION_DUPLICATE_EPS,
-    );
-
-    if (!isExactDuplicate) {
-      normalized.push({ x, y, width, height });
+    if (
+      width < MIN_NORM_WIDTH ||
+      height < MIN_NORM_HEIGHT ||
+      height > MAX_SINGLE_GLYPH_HEIGHT
+    ) {
+      continue;
     }
+
+    raw.push({ x, y, width, height });
   }
 
-  return normalized;
+  return coalesceSameLineRectsWithinSelection(raw);
 }
 
-/**
- * Projects a normalized [0.0, 1.0] rectangle into CSS pixel dimensions
- * for any target screen width or zoom factor.
- */
 export function normalizedToViewportRect(
   rect: NormalizedRect,
   pageWidth: number,
@@ -113,10 +233,6 @@ export function normalizedToViewportRect(
   };
 }
 
-/**
- * Converts a client pointer coordinate to normalized [0.0, 1.0] page space.
- * Returns null if the pointer lies outside the page container.
- */
 export function clientPointToNormalized(
   clientX: number,
   clientY: number,
@@ -138,10 +254,6 @@ export function clientPointToNormalized(
   };
 }
 
-/**
- * Transforms a top-left normalized [0.0, 1.0] rect into bottom-left PDF point space
- * for non-destructive export via pdf-lib.
- */
 export function normalizedRectToPdfPoints(
   rect: NormalizedRect,
   pdfPageWidth: number,
@@ -168,11 +280,6 @@ export function pointInNormalizedRect(
   );
 }
 
-/**
- * Deterministic reverse-stacking hit-test for highlight annotations on a page.
- * When two highlights overlap, returns ONLY the single topmost annotation UUID
- * so clicks never affect underlying or adjacent annotations.
- */
 export function hitTestHighlightAnnotations(
   point: NormalizedPoint,
   pageAnnotations: readonly AnnotationRecord[],
@@ -192,10 +299,6 @@ export function hitTestHighlightAnnotations(
   return null;
 }
 
-/**
- * Computes a popover anchor bounding box for a single annotation's rects
- * (strictly for UI popover positioning — never mutates geometry).
- */
 export function getPopoverAnchorRect(
   rects: readonly NormalizedRect[],
 ): NormalizedRect {
@@ -223,9 +326,6 @@ export function getPopoverAnchorRect(
   };
 }
 
-/**
- * Converts a 3-digit or 6-digit hex color string into CSS rgba() with fallback.
- */
 export function hexToRgba(hex: string, alpha: number): string {
   const cleaned = hex.trim().replace(/^#/, '');
   let expanded = cleaned;

@@ -17,6 +17,7 @@ import {
 import {
   clientPointToNormalized,
   domRectsToNormalized,
+  getLeafTextClientRects,
   hitTestHighlightAnnotations,
 } from '@/lib/pdf/normalizeCoords';
 import {
@@ -286,7 +287,7 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
         const quoteText = selection.toString().replace(/\s+/g, ' ').trim();
 
         if (quoteText.length > 0) {
-          const clientRects = Array.from(range.getClientRects());
+          const clientRects = getLeafTextClientRects(range);
           const normalizedRects = domRectsToNormalized(clientRects, pageRect);
 
           if (normalizedRects.length > 0) {
@@ -478,7 +479,7 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
     >
       <div
         className={cn(
-          'relative h-full w-full overflow-hidden rounded-[3px] transition-shadow duration-200',
+          'relative isolate h-full w-full overflow-hidden rounded-[3px] transition-shadow duration-200',
           theme.pageFrame,
           isDragOverImage && 'ring-2 ring-sky-400',
         )}
@@ -505,20 +506,18 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
           </div>
         )}
 
-        {/* Layer 2 (z-20): Independent UUID Highlight Layer */}
-        <div className="pointer-events-none absolute inset-0 z-20">
-          <HighlightLayer
-            pageNumber={pageNumber}
-            themeMode={themeMode}
-            selectedAnnotationId={selectedAnnotationId}
-            interactive={textInteractionEnabled}
-            onSelectAnnotation={(id) => {
-              setSelectionDraft(null);
-              setOpenNoteForId(null);
-              onSelectAnnotation(id);
-            }}
-          />
-        </div>
+        {/* Layer 2 (z-20): Direct sibling so mix-blend-screen / multiply blends cleanly with canvas */}
+        <HighlightLayer
+          pageNumber={pageNumber}
+          themeMode={themeMode}
+          selectedAnnotationId={selectedAnnotationId}
+          interactive={textInteractionEnabled}
+          onSelectAnnotation={(id) => {
+            setSelectionDraft(null);
+            setOpenNoteForId(null);
+            onSelectAnnotation(id);
+          }}
+        />
 
         {/* Layer 3 (z-30): PDF.js Selectable TextLayer with endOfContent anchor */}
         <div
