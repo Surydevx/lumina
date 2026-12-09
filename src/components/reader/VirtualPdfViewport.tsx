@@ -148,7 +148,7 @@ export const VirtualPdfViewport = forwardRef<
     count: pdfDoc.numPages,
     getScrollElement: () => scrollContainerRef.current,
     estimateSize: (index) => getMetricsForIndex(index).cssHeight + PDF_PAGE_GAP_PX,
-    overscan: PDF_VIRTUAL_OVERSCAN,
+    overscan: zoomLevel >= 1.75 ? 1 : PDF_VIRTUAL_OVERSCAN,
   });
 
   useEffect(() => {

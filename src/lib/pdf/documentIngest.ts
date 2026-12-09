@@ -1,8 +1,13 @@
 import { getLuminaDb } from '@/lib/db/dexie';
 import { scheduleSyncFlush } from '@/lib/db/syncEngine';
 import { registerOptimisticBlobUrl } from '@/lib/pdf/blobUrlCache';
+import { stripLuminaAnnotationsFromPdf } from '@/lib/pdf/exportAnnotatedPdf';
 import { generatePdfPage1Thumbnail } from '@/lib/pdf/thumbnailGenerator';
-import type { DocumentRecord, ReadingStateRecord } from '@/types/domain';
+import type {
+  AnnotationRecord,
+  DocumentRecord,
+  ReadingStateRecord,
+} from '@/types/domain';
 
 const inFlightDemoThumbnails = new Set<string>();
 
@@ -35,8 +40,24 @@ export async function ingestUploadedPdfFile(params: {
   }
 
   const buffer = await file.arrayBuffer();
-  const pdfBytes = new Uint8Array(buffer);
-  const { pageCount, thumbnailBlob } = await generatePdfPage1Thumbnail(pdfBytes);
+  let pdfBytes: Uint8Array = new Uint8Array(buffer);
+  const {
+    pageCount: rawPageCount,
+    thumbnailBlob,
+    luminaManifest,
+    embeddedImageBlobs,
+  } = await generatePdfPage1Thumbnail(pdfBytes);
+
+  // If this PDF was exported by Lumina, strip Lumina's static PDF /Annots & appendix
+  // so restored native annotations are 100% editable, recolorable, and deletable!
+  let pageCount = rawPageCount;
+  if (luminaManifest) {
+    pdfBytes = await stripLuminaAnnotationsFromPdf(
+      pdfBytes,
+      luminaManifest.originalPageCount,
+    );
+    pageCount = luminaManifest.originalPageCount || rawPageCount;
+  }
 
   const documentId = crypto.randomUUID();
   const now = new Date().toISOString();
@@ -81,10 +102,13 @@ export async function ingestUploadedPdfFile(params: {
   const db = getLuminaDb();
   await db.transaction(
     'rw',
-    db.documents,
-    db.readingStates,
-    db.localBlobs,
-    db.syncQueue,
+    [
+      db.documents,
+      db.readingStates,
+      db.annotations,
+      db.localBlobs,
+      db.syncQueue,
+    ],
     async () => {
       await db.localBlobs.put({
         key: pdfBlobKey,
@@ -112,6 +136,48 @@ export async function ingestUploadedPdfFile(params: {
 
       await db.documents.put(docRecord);
       await db.readingStates.put(initialReadingState);
+
+      if (luminaManifest && luminaManifest.annotations.length > 0) {
+        const restoredAnnotations: AnnotationRecord[] = [];
+        for (const orig of luminaManifest.annotations) {
+          const newAnnId = crypto.randomUUID();
+          let nextPayload = orig.payload;
+
+          if (orig.payload.kind === 'image') {
+            const imgBlob = embeddedImageBlobs[orig.id];
+            if (imgBlob) {
+              const newBlobKey = `blob:image:${newAnnId}`;
+              registerOptimisticBlobUrl(newBlobKey, imgBlob);
+              await db.localBlobs.put({
+                key: newBlobKey,
+                documentId,
+                kind: 'image',
+                mimeType: imgBlob.type || 'image/png',
+                blob: imgBlob,
+                uploadedToR2: false,
+                r2Key: `${userId}/${documentId}/images/${newAnnId}.webp`,
+                createdAt: now,
+              });
+              nextPayload = {
+                ...orig.payload,
+                localBlobKey: newBlobKey,
+                r2Key: `${userId}/${documentId}/images/${newAnnId}.webp`,
+              };
+            }
+          }
+
+          restoredAnnotations.push({
+            ...orig,
+            id: newAnnId,
+            documentId,
+            userId,
+            payload: nextPayload,
+            deletedAt: null,
+            updatedAt: now,
+          });
+        }
+        await db.annotations.bulkPut(restoredAnnotations);
+      }
 
       await db.syncQueue.add({
         entityType: 'blob',

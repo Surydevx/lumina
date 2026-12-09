@@ -82,6 +82,8 @@ export function LibraryHub() {
           setAuthUser({ id: user.id, email: user.email ?? null });
           await flushSyncQueueNow();
           await pullLibraryFromCloud();
+        } else {
+          await ensureDemoSeeded();
         }
       }
       if (active) {

@@ -18,10 +18,19 @@ export interface CreateAnnotationInput {
   payload: AnnotationPayload;
 }
 
+type HistoryEntry =
+  | { kind: 'create'; record: AnnotationRecord }
+  | { kind: 'update'; before: AnnotationRecord; after: AnnotationRecord }
+  | { kind: 'delete'; before: AnnotationRecord };
+
+const MAX_HISTORY = 100;
+
 interface AnnotationsState {
   byId: Record<string, AnnotationRecord>;
   byPage: Record<number, string[]>;
   hydratedDocumentId: string | null;
+  undoStack: HistoryEntry[];
+  redoStack: HistoryEntry[];
 
   hydrateDocument: (documentId: string) => Promise<void>;
   createAnnotation: (input: CreateAnnotationInput) => AnnotationRecord;
@@ -32,6 +41,8 @@ interface AnnotationsState {
     >,
   ) => void;
   softDeleteAnnotation: (id: string) => void;
+  undo: () => boolean;
+  redo: () => boolean;
   applyRemoteDelta: (record: AnnotationRecord) => void;
   clear: () => void;
 }
@@ -60,10 +71,42 @@ function buildPageIndex(records: AnnotationRecord[]): {
   return { byId, byPage };
 }
 
+function persistAnnotationMutation(
+  record: AnnotationRecord,
+  operation: 'upsert' | 'delete',
+): void {
+  const db = getLuminaDb();
+  const now = record.updatedAt;
+  void db
+    .transaction('rw', db.annotations, db.syncQueue, async () => {
+      await db.annotations.put(record);
+      await db.syncQueue.add({
+        entityType: 'annotation',
+        entityId: record.id,
+        documentId: record.documentId,
+        operation,
+        payload: record as unknown as Record<string, unknown>,
+        retryCount: 0,
+        createdAt: now,
+      });
+    })
+    .then(() => scheduleSyncFlush());
+}
+
+function pushHistory(
+  stack: HistoryEntry[],
+  entry: HistoryEntry,
+): HistoryEntry[] {
+  const next = [...stack, entry];
+  return next.length > MAX_HISTORY ? next.slice(next.length - MAX_HISTORY) : next;
+}
+
 export const useAnnotationsStore = create<AnnotationsState>((set, get) => ({
   byId: {},
   byPage: {},
   hydratedDocumentId: null,
+  undoStack: [],
+  redoStack: [],
 
   hydrateDocument: async (documentId) => {
     const db = getLuminaDb();
@@ -72,7 +115,13 @@ export const useAnnotationsStore = create<AnnotationsState>((set, get) => ({
       .equals(documentId)
       .toArray();
     const { byId, byPage } = buildPageIndex(rows);
-    set({ byId, byPage, hydratedDocumentId: documentId });
+    set({
+      byId,
+      byPage,
+      hydratedDocumentId: documentId,
+      undoStack: [],
+      redoStack: [],
+    });
   },
 
   createAnnotation: (input) => {
@@ -100,25 +149,12 @@ export const useAnnotationsStore = create<AnnotationsState>((set, get) => ({
           ...state.byPage,
           [record.pageNumber]: [...existingPageIds, record.id],
         },
+        undoStack: pushHistory(state.undoStack, { kind: 'create', record }),
+        redoStack: [],
       };
     });
 
-    const db = getLuminaDb();
-    void db
-      .transaction('rw', db.annotations, db.syncQueue, async () => {
-        await db.annotations.put(record);
-        await db.syncQueue.add({
-          entityType: 'annotation',
-          entityId: record.id,
-          documentId: record.documentId,
-          operation: 'upsert',
-          payload: record as unknown as Record<string, unknown>,
-          retryCount: 0,
-          createdAt: now,
-        });
-      })
-      .then(() => scheduleSyncFlush());
-
+    persistAnnotationMutation(record, 'upsert');
     return record;
   },
 
@@ -135,23 +171,15 @@ export const useAnnotationsStore = create<AnnotationsState>((set, get) => ({
 
     set((state) => ({
       byId: { ...state.byId, [id]: updated },
+      undoStack: pushHistory(state.undoStack, {
+        kind: 'update',
+        before: existing,
+        after: updated,
+      }),
+      redoStack: [],
     }));
 
-    const db = getLuminaDb();
-    void db
-      .transaction('rw', db.annotations, db.syncQueue, async () => {
-        await db.annotations.put(updated);
-        await db.syncQueue.add({
-          entityType: 'annotation',
-          entityId: updated.id,
-          documentId: updated.documentId,
-          operation: 'upsert',
-          payload: updated as unknown as Record<string, unknown>,
-          retryCount: 0,
-          createdAt: now,
-        });
-      })
-      .then(() => scheduleSyncFlush());
+    persistAnnotationMutation(updated, 'upsert');
   },
 
   softDeleteAnnotation: (id) => {
@@ -177,24 +205,158 @@ export const useAnnotationsStore = create<AnnotationsState>((set, get) => ({
           ...state.byPage,
           [existing.pageNumber]: pageList,
         },
+        undoStack: pushHistory(state.undoStack, {
+          kind: 'delete',
+          before: existing,
+        }),
+        redoStack: [],
       };
     });
 
-    const db = getLuminaDb();
-    void db
-      .transaction('rw', db.annotations, db.syncQueue, async () => {
-        await db.annotations.put(tombstoned);
-        await db.syncQueue.add({
-          entityType: 'annotation',
-          entityId: tombstoned.id,
-          documentId: tombstoned.documentId,
-          operation: 'delete',
-          payload: tombstoned as unknown as Record<string, unknown>,
-          retryCount: 0,
-          createdAt: now,
-        });
-      })
-      .then(() => scheduleSyncFlush());
+    persistAnnotationMutation(tombstoned, 'delete');
+  },
+
+  undo: () => {
+    const state = get();
+    if (state.undoStack.length === 0) return false;
+
+    const entry = state.undoStack[state.undoStack.length - 1];
+    const nextUndo = state.undoStack.slice(0, -1);
+    const nextRedo = pushHistory(state.redoStack, entry);
+    const now = new Date().toISOString();
+
+    if (entry.kind === 'create') {
+      const tombstoned: AnnotationRecord = {
+        ...entry.record,
+        deletedAt: now,
+        updatedAt: now,
+      };
+      set((s) => {
+        const nextById = { ...s.byId };
+        delete nextById[entry.record.id];
+        return {
+          byId: nextById,
+          byPage: {
+            ...s.byPage,
+            [entry.record.pageNumber]: (
+              s.byPage[entry.record.pageNumber] ?? []
+            ).filter((id) => id !== entry.record.id),
+          },
+          undoStack: nextUndo,
+          redoStack: nextRedo,
+        };
+      });
+      persistAnnotationMutation(tombstoned, 'delete');
+      return true;
+    }
+
+    if (entry.kind === 'update') {
+      const restored: AnnotationRecord = {
+        ...entry.before,
+        updatedAt: now,
+      };
+      set((s) => ({
+        byId: { ...s.byId, [restored.id]: restored },
+        undoStack: nextUndo,
+        redoStack: nextRedo,
+      }));
+      persistAnnotationMutation(restored, 'upsert');
+      return true;
+    }
+
+    // Undo a deletion -> resurrect exact original UUID
+    const resurrected: AnnotationRecord = {
+      ...entry.before,
+      deletedAt: null,
+      updatedAt: now,
+    };
+    set((s) => {
+      const pageList = s.byPage[resurrected.pageNumber] ?? [];
+      return {
+        byId: { ...s.byId, [resurrected.id]: resurrected },
+        byPage: {
+          ...s.byPage,
+          [resurrected.pageNumber]: pageList.includes(resurrected.id)
+            ? pageList
+            : [...pageList, resurrected.id],
+        },
+        undoStack: nextUndo,
+        redoStack: nextRedo,
+      };
+    });
+    persistAnnotationMutation(resurrected, 'upsert');
+    return true;
+  },
+
+  redo: () => {
+    const state = get();
+    if (state.redoStack.length === 0) return false;
+
+    const entry = state.redoStack[state.redoStack.length - 1];
+    const nextRedo = state.redoStack.slice(0, -1);
+    const nextUndo = pushHistory(state.undoStack, entry);
+    const now = new Date().toISOString();
+
+    if (entry.kind === 'create') {
+      const restored: AnnotationRecord = {
+        ...entry.record,
+        deletedAt: null,
+        updatedAt: now,
+      };
+      set((s) => {
+        const pageList = s.byPage[restored.pageNumber] ?? [];
+        return {
+          byId: { ...s.byId, [restored.id]: restored },
+          byPage: {
+            ...s.byPage,
+            [restored.pageNumber]: pageList.includes(restored.id)
+              ? pageList
+              : [...pageList, restored.id],
+          },
+          undoStack: nextUndo,
+          redoStack: nextRedo,
+        };
+      });
+      persistAnnotationMutation(restored, 'upsert');
+      return true;
+    }
+
+    if (entry.kind === 'update') {
+      const reapplied: AnnotationRecord = {
+        ...entry.after,
+        updatedAt: now,
+      };
+      set((s) => ({
+        byId: { ...s.byId, [reapplied.id]: reapplied },
+        undoStack: nextUndo,
+        redoStack: nextRedo,
+      }));
+      persistAnnotationMutation(reapplied, 'upsert');
+      return true;
+    }
+
+    const tombstoned: AnnotationRecord = {
+      ...entry.before,
+      deletedAt: now,
+      updatedAt: now,
+    };
+    set((s) => {
+      const nextById = { ...s.byId };
+      delete nextById[entry.before.id];
+      return {
+        byId: nextById,
+        byPage: {
+          ...s.byPage,
+          [entry.before.pageNumber]: (
+            s.byPage[entry.before.pageNumber] ?? []
+          ).filter((id) => id !== entry.before.id),
+        },
+        undoStack: nextUndo,
+        redoStack: nextRedo,
+      };
+    });
+    persistAnnotationMutation(tombstoned, 'delete');
+    return true;
   },
 
   applyRemoteDelta: (record) => {
@@ -231,5 +393,12 @@ export const useAnnotationsStore = create<AnnotationsState>((set, get) => ({
     });
   },
 
-  clear: () => set({ byId: {}, byPage: {}, hydratedDocumentId: null }),
+  clear: () =>
+    set({
+      byId: {},
+      byPage: {},
+      hydratedDocumentId: null,
+      undoStack: [],
+      redoStack: [],
+    }),
 }));

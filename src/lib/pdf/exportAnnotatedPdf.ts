@@ -1,17 +1,40 @@
-import { PDFDocument, StandardFonts, rgb, type RGB } from 'pdf-lib';
+import {
+  PDFArray,
+  PDFDict,
+  PDFDocument,
+  PDFName,
+  PDFString,
+  StandardFonts,
+  rgb,
+  type PDFPage,
+  type PDFRef,
+  type RGB,
+} from 'pdf-lib';
 import { getStroke } from 'perfect-freehand';
 import { getLuminaDb } from '@/lib/db/dexie';
 import { normalizedRectToPdfPoints } from '@/lib/pdf/normalizeCoords';
 import { getAppMode } from '@/lib/supabase/config';
 import type { AnnotationRecord, InkPoint } from '@/types/domain';
 
+export const LUMINA_SIDECAR_FILENAME = 'lumina-annotations.json';
+export const LUMINA_ANNOT_AUTHOR = 'Lumina';
+
+export interface LuminaSidecarManifest {
+  version: 1;
+  documentTitle: string;
+  originalPageCount: number;
+  exportedAt: string;
+  annotations: AnnotationRecord[];
+}
+
 export interface ExportPdfOptions {
   includeHighlights: boolean;
   includeImages: boolean;
   includeInk: boolean;
   includeNotesAppendix: boolean;
+  /** Default true: writes standard PDF /Annots + Lumina sidecar so re-uploading restores 100% editable annotations */
+  keepEditableInLumina?: boolean;
   onProgress?: (percent: number, stage: string) => void;
-  /** Optional dependency injection for tests or custom image resolvers */
   resolveImageBlob?: (annotation: AnnotationRecord) => Promise<Blob | null>;
 }
 
@@ -26,10 +49,7 @@ export interface ExportPdfResult {
   };
 }
 
-/**
- * Converts a 3-digit or 6-digit hex color string into pdf-lib RGB [0..1].
- */
-export function hexToPdfRgb(hex: string): RGB {
+function parseHexRgbTuple(hex: string): [number, number, number] {
   const cleaned = hex.trim().replace(/^#/, '');
   const expanded =
     cleaned.length === 3
@@ -40,19 +60,21 @@ export function hexToPdfRgb(hex: string): RGB {
       : cleaned;
 
   if (!/^[0-9a-fA-F]{6}$/.test(expanded)) {
-    return rgb(0.99, 0.88, 0.28); // Fallback Yellow #fde047
+    return [0.99, 0.88, 0.28];
   }
 
-  const r = Number.parseInt(expanded.slice(0, 2), 16) / 255;
-  const g = Number.parseInt(expanded.slice(2, 4), 16) / 255;
-  const b = Number.parseInt(expanded.slice(4, 6), 16) / 255;
+  return [
+    Number.parseInt(expanded.slice(0, 2), 16) / 255,
+    Number.parseInt(expanded.slice(2, 4), 16) / 255,
+    Number.parseInt(expanded.slice(4, 6), 16) / 255,
+  ];
+}
+
+export function hexToPdfRgb(hex: string): RGB {
+  const [r, g, b] = parseHexRgbTuple(hex);
   return rgb(r, g, b);
 }
 
-/**
- * Sanitizes Unicode strings (LaTeX/math symbols, smart quotes, emojis) into
- * WinAnsi-safe ASCII/Latin-1 text so pdf-lib StandardFonts never throw.
- */
 export function sanitizeWinAnsi(input: string): string {
   const replacements: ReadonlyArray<[RegExp, string]> = [
     [/[\u2018\u2019]/g, "'"],
@@ -78,14 +100,9 @@ export function sanitizeWinAnsi(input: string): string {
     text = text.replace(pattern, replacement);
   }
 
-  // Keep printable ASCII + WinAnsi Latin-1 range (0x20..0x7E, 0xA0..0xFF) and newlines
   return text.replace(/[^\x20-\x7E\xA0-\xFF\n]/g, '');
 }
 
-/**
- * Generates a closed SVG path using STRICTLY `M`, `Q`, and `Z` commands
- * (100% compatible with pdf-lib's `drawSvgPath`, avoiding `T` shorthand).
- */
 export function buildPdfCompatibleInkPath(params: {
   points: readonly InkPoint[];
   strokeWidthNorm: number;
@@ -177,24 +194,15 @@ function isJpegBytes(bytes: Uint8Array): boolean {
   );
 }
 
-/**
- * Transcodes WebP (or other browser-supported raster blobs) to lossless PNG
- * bytes via an offscreen canvas since pdf-lib natively embeds PNG & JPEG only.
- */
 async function transcodeBlobToPngBytes(blob: Blob): Promise<Uint8Array | null> {
   if (typeof document === 'undefined') return null;
 
   const canvas = document.createElement('canvas');
   try {
-    let width = 0;
-    let height = 0;
-
     if (typeof createImageBitmap === 'function') {
       const bitmap = await createImageBitmap(blob);
-      width = bitmap.width;
-      height = bitmap.height;
-      canvas.width = Math.max(1, width);
-      canvas.height = Math.max(1, height);
+      canvas.width = Math.max(1, bitmap.width);
+      canvas.height = Math.max(1, bitmap.height);
       const ctx = canvas.getContext('2d');
       if (!ctx) {
         bitmap.close();
@@ -265,6 +273,20 @@ async function defaultResolveImageBlob(
   return null;
 }
 
+function appendPageAnnotation(
+  pdfDoc: PDFDocument,
+  page: PDFPage,
+  annotRef: PDFRef,
+): void {
+  const annotsKey = PDFName.of('Annots');
+  let annots = page.node.lookupMaybe(annotsKey, PDFArray);
+  if (!annots) {
+    annots = pdfDoc.context.obj([]);
+    page.node.set(annotsKey, annots);
+  }
+  annots.push(annotRef);
+}
+
 function wrapNoteLines(text: string, maxChars: number): string[] {
   const safe = sanitizeWinAnsi(text);
   const paragraphs = safe.split('\n');
@@ -292,10 +314,6 @@ function wrapNoteLines(text: string, maxChars: number): string[] {
   return lines;
 }
 
-/**
- * Fetches immutable original PDF bytes from local Dexie cache or presigned R2 GET URL.
- * NEVER mutates the source object in storage.
- */
 export async function loadImmutableSourcePdfBytes(params: {
   documentId: string;
   localPdfBlobKey: string | null;
@@ -315,16 +333,12 @@ export async function loadImmutableSourcePdfBytes(params: {
       body: JSON.stringify({ documentId: params.documentId }),
     });
     if (!presign.ok) {
-      throw new Error('Could not authorize PDF download from Cloudflare R2.');
+      throw new Error('Could not authorize PDF download.');
     }
     const { url } = (await presign.json()) as { url?: string };
-    if (!url) {
-      throw new Error('Presigned PDF URL missing.');
-    }
+    if (!url) throw new Error('Presigned PDF URL missing.');
     const pdfRes = await fetch(url);
-    if (!pdfRes.ok) {
-      throw new Error('Failed to fetch immutable PDF from Cloudflare R2.');
-    }
+    if (!pdfRes.ok) throw new Error('Failed to fetch immutable PDF.');
     return new Uint8Array(await pdfRes.arrayBuffer());
   }
 
@@ -332,10 +346,48 @@ export async function loadImmutableSourcePdfBytes(params: {
 }
 
 /**
- * Non-destructively composites highlights, pasted WebP/PNG/JPEG images,
- * vector freehand ink strokes, and an optional Study Notes appendix onto a
- * fresh copy of the source PDF bytes.
+ * Strips ONLY Lumina-authored PDF `/Annots` (tagged `/T (Lumina)`) and any
+ * appended Notes Summary pages so a re-uploaded Lumina PDF opens cleanly with
+ * 100% editable, recolorable, and deletable native Lumina overlays.
  */
+export async function stripLuminaAnnotationsFromPdf(
+  pdfBytes: Uint8Array,
+  originalPageCount?: number,
+): Promise<Uint8Array> {
+  const pdfDoc = await PDFDocument.load(new Uint8Array(pdfBytes), {
+    ignoreEncryption: true,
+  });
+
+  if (
+    typeof originalPageCount === 'number' &&
+    originalPageCount > 0 &&
+    pdfDoc.getPageCount() > originalPageCount
+  ) {
+    for (let i = pdfDoc.getPageCount() - 1; i >= originalPageCount; i -= 1) {
+      pdfDoc.removePage(i);
+    }
+  }
+
+  const annotsKey = PDFName.of('Annots');
+  const titleKey = PDFName.of('T');
+
+  for (const page of pdfDoc.getPages()) {
+    const annots = page.node.lookupMaybe(annotsKey, PDFArray);
+    if (!annots) continue;
+
+    for (let i = annots.size() - 1; i >= 0; i -= 1) {
+      const annot = annots.lookupMaybe(i, PDFDict);
+      if (!annot) continue;
+      const tVal = annot.lookupMaybe(titleKey, PDFString);
+      if (tVal && tVal.decodeText() === LUMINA_ANNOT_AUTHOR) {
+        annots.remove(i);
+      }
+    }
+  }
+
+  return pdfDoc.save();
+}
+
 export async function exportAnnotatedPdfBytes(params: {
   sourcePdfBytes: Uint8Array;
   documentTitle: string;
@@ -344,15 +396,16 @@ export async function exportAnnotatedPdfBytes(params: {
 }): Promise<ExportPdfResult> {
   const { sourcePdfBytes, documentTitle, annotations, options } = params;
   const resolveImage = options.resolveImageBlob ?? defaultResolveImageBlob;
+  const keepEditable = options.keepEditableInLumina ?? true;
 
   options.onProgress?.(10, 'Loading immutable PDF copy…');
-  // Clone source bytes defensively so the caller's Uint8Array is never mutated
   const clonedSource = new Uint8Array(sourcePdfBytes);
   const pdfDoc = await PDFDocument.load(clonedSource, {
     ignoreEncryption: true,
   });
 
   const pages = pdfDoc.getPages();
+  const originalPageCount = pages.length;
   const active = annotations
     .filter((a) => a.deletedAt === null)
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
@@ -360,55 +413,113 @@ export async function exportAnnotatedPdfBytes(params: {
   let highlightsDrawn = 0;
   let imagesDrawn = 0;
   let strokesDrawn = 0;
+  const exportedAnnotations: AnnotationRecord[] = [];
 
-  // 1. Highlights (each UUID drawn independently — zero merging)
+  // 1. Highlights, Underlines, Strikethroughs & Formula Boxes
   if (options.includeHighlights) {
-    options.onProgress?.(30, 'Compositing highlights…');
+    options.onProgress?.(30, 'Compositing highlights & markups…');
     for (const ann of active) {
       if (ann.payload.kind !== 'highlight') continue;
       const page = pages[ann.pageNumber - 1];
       if (!page) continue;
 
       const { width: pageW, height: pageH } = page.getSize();
-      const fillColor = hexToPdfRgb(ann.color);
       const markupStyle = ann.payload.style ?? 'highlight';
+      const [r, g, b] = parseHexRgbTuple(ann.color);
+      const fillColor = rgb(r, g, b);
 
-      for (const rect of ann.payload.rects) {
-        const pt = normalizedRectToPdfPoints(rect, pageW, pageH);
-        if (markupStyle === 'underline') {
-          page.drawLine({
-            start: { x: pt.x, y: pt.y + 1 },
-            end: { x: pt.x + pt.width, y: pt.y + 1 },
-            thickness: 1.5,
-            color: fillColor,
-            opacity: 0.92,
+      if (keepEditable) {
+        // Standard PDF Text Markup Annotation (/Highlight, /Underline, /StrikeOut)
+        // Visible in Chrome/Preview/Acrobat AND cleanly strippable on re-import!
+        const quadPoints: number[] = [];
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+
+        for (const rect of ann.payload.rects) {
+          const pt = normalizedRectToPdfPoints(rect, pageW, pageH);
+          const x1 = pt.x;
+          const x2 = pt.x + pt.width;
+          const y1 = pt.y;
+          const y2 = pt.y + pt.height;
+          minX = Math.min(minX, x1);
+          minY = Math.min(minY, y1);
+          maxX = Math.max(maxX, x2);
+          maxY = Math.max(maxY, y2);
+          // PDF QuadPoints order: Top-Left, Top-Right, Bottom-Left, Bottom-Right
+          quadPoints.push(x1, y2, x2, y2, x1, y1, x2, y1);
+        }
+
+        if (quadPoints.length > 0) {
+          const subtype =
+            markupStyle === 'underline'
+              ? 'Underline'
+              : markupStyle === 'strikethrough'
+                ? 'StrikeOut'
+                : 'Highlight';
+
+          const annotDict = pdfDoc.context.obj({
+            Type: 'Annot',
+            Subtype: subtype,
+            Rect: [minX, minY, maxX, maxY],
+            QuadPoints: quadPoints,
+            C: [r, g, b],
+            CA: markupStyle === 'highlight' ? 0.38 : 0.95,
+            F: 4, // Print + visible
+            T: PDFString.of(LUMINA_ANNOT_AUTHOR),
           });
-        } else if (markupStyle === 'strikethrough') {
-          const midY = pt.y + pt.height * 0.48;
-          page.drawLine({
-            start: { x: pt.x, y: midY },
-            end: { x: pt.x + pt.width, y: midY },
-            thickness: 1.5,
-            color: fillColor,
-            opacity: 0.92,
-          });
-        } else {
-          page.drawRectangle({
-            x: pt.x,
-            y: pt.y,
-            width: pt.width,
-            height: pt.height,
-            color: fillColor,
-            opacity: 0.34,
-            borderWidth: 0,
-          });
+          if (ann.noteMarkdown?.trim()) {
+            annotDict.set(
+              PDFName.of('Contents'),
+              PDFString.of(sanitizeWinAnsi(ann.noteMarkdown.trim())),
+            );
+          }
+
+          const ref = pdfDoc.context.register(annotDict);
+          appendPageAnnotation(pdfDoc, page, ref);
+        }
+      } else {
+        // Permanent flattened burn-in mode
+        for (const rect of ann.payload.rects) {
+          const pt = normalizedRectToPdfPoints(rect, pageW, pageH);
+          if (markupStyle === 'underline') {
+            page.drawLine({
+              start: { x: pt.x, y: pt.y + 1 },
+              end: { x: pt.x + pt.width, y: pt.y + 1 },
+              thickness: 1.5,
+              color: fillColor,
+              opacity: 0.92,
+            });
+          } else if (markupStyle === 'strikethrough') {
+            const midY = pt.y + pt.height * 0.48;
+            page.drawLine({
+              start: { x: pt.x, y: midY },
+              end: { x: pt.x + pt.width, y: midY },
+              thickness: 1.5,
+              color: fillColor,
+              opacity: 0.92,
+            });
+          } else {
+            page.drawRectangle({
+              x: pt.x,
+              y: pt.y,
+              width: pt.width,
+              height: pt.height,
+              color: fillColor,
+              opacity: 0.34,
+              borderWidth: 0,
+            });
+          }
         }
       }
+
       highlightsDrawn += 1;
+      exportedAnnotations.push(ann);
     }
   }
 
-  // 2. Pasted Images (WebP -> PNG transcode + normalized coordinate placement)
+  // 2. Pasted Images
   if (options.includeImages) {
     options.onProgress?.(55, 'Embedding pasted images…');
     for (const ann of active) {
@@ -421,15 +532,21 @@ export async function exportAnnotatedPdfBytes(params: {
 
       const rawBytes = await readBlobAsUint8Array(blob);
       let embedded = null;
+      let embedBytes = rawBytes;
+      let embedExt = 'png';
 
       if (isPngBytes(rawBytes) || blob.type === 'image/png') {
         embedded = await pdfDoc.embedPng(rawBytes);
+        embedExt = 'png';
       } else if (isJpegBytes(rawBytes) || blob.type === 'image/jpeg') {
         embedded = await pdfDoc.embedJpg(rawBytes);
+        embedExt = 'jpg';
       } else {
         const pngBytes = await transcodeBlobToPngBytes(blob);
         if (pngBytes) {
           embedded = await pdfDoc.embedPng(pngBytes);
+          embedBytes = pngBytes;
+          embedExt = 'png';
         }
       }
 
@@ -437,13 +554,54 @@ export async function exportAnnotatedPdfBytes(params: {
 
       const { width: pageW, height: pageH } = page.getSize();
       const pt = normalizedRectToPdfPoints(ann.payload.rect, pageW, pageH);
-      page.drawImage(embedded, {
-        x: pt.x,
-        y: pt.y,
-        width: pt.width,
-        height: pt.height,
-      });
+
+      if (keepEditable) {
+        // Standard PDF /Stamp annotation with Form XObject /AP stream (removable on re-import!)
+        await embedded.embed();
+        const opStr = `q ${pt.width.toFixed(2)} 0 0 ${pt.height.toFixed(2)} 0 0 cm /Im0 Do Q`;
+        const formStream = pdfDoc.context.stream(opStr, {
+          Type: 'XObject',
+          Subtype: 'Form',
+          BBox: [0, 0, pt.width, pt.height],
+          Resources: {
+            XObject: {
+              Im0: embedded.ref,
+            },
+          },
+        });
+        const formRef = pdfDoc.context.register(formStream);
+        const stampRef = pdfDoc.context.register(
+          pdfDoc.context.obj({
+            Type: 'Annot',
+            Subtype: 'Stamp',
+            Rect: [pt.x, pt.y, pt.x + pt.width, pt.y + pt.height],
+            AP: { N: formRef },
+            F: 4,
+            T: PDFString.of(LUMINA_ANNOT_AUTHOR),
+          }),
+        );
+        appendPageAnnotation(pdfDoc, page, stampRef);
+
+        // Attach image binary so re-uploading restores the live resizable image node
+        await pdfDoc.attach(
+          embedBytes,
+          `lumina-img-${ann.id}.${embedExt}`,
+          {
+            mimeType: embedExt === 'jpg' ? 'image/jpeg' : 'image/png',
+            description: 'Lumina pasted study image',
+          },
+        );
+      } else {
+        page.drawImage(embedded, {
+          x: pt.x,
+          y: pt.y,
+          width: pt.width,
+          height: pt.height,
+        });
+      }
+
       imagesDrawn += 1;
+      exportedAnnotations.push(ann);
     }
   }
 
@@ -456,26 +614,92 @@ export async function exportAnnotatedPdfBytes(params: {
       if (!page) continue;
 
       const { width: pageW, height: pageH } = page.getSize();
-      const svgPath = buildPdfCompatibleInkPath({
-        points: ann.payload.points,
-        strokeWidthNorm: ann.payload.strokeWidth,
-        pageWidth: pageW,
-        pageHeight: pageH,
-      });
-      if (!svgPath) continue;
+      const [r, g, b] = parseHexRgbTuple(ann.color);
 
-      // In pdf-lib, drawSvgPath flips SVG downward Y relative to (x, y)
-      page.drawSvgPath(svgPath, {
-        x: 0,
-        y: pageH,
-        color: hexToPdfRgb(ann.color),
-        opacity: ann.payload.opacity,
-      });
+      if (keepEditable) {
+        const coords: number[] = [];
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+
+        for (const [nx, ny] of ann.payload.points) {
+          const px = nx * pageW;
+          const py = (1 - ny) * pageH;
+          coords.push(px, py);
+          minX = Math.min(minX, px);
+          minY = Math.min(minY, py);
+          maxX = Math.max(maxX, px);
+          maxY = Math.max(maxY, py);
+        }
+
+        if (coords.length >= 2) {
+          const widthPts = Math.max(1.2, ann.payload.strokeWidth * pageW);
+          const pad = widthPts * 2;
+          const inkRef = pdfDoc.context.register(
+            pdfDoc.context.obj({
+              Type: 'Annot',
+              Subtype: 'Ink',
+              Rect: [minX - pad, minY - pad, maxX + pad, maxY + pad],
+              InkList: [coords],
+              C: [r, g, b],
+              CA: ann.payload.opacity,
+              BS: { W: widthPts, S: 'S' },
+              F: 4,
+              T: PDFString.of(LUMINA_ANNOT_AUTHOR),
+            }),
+          );
+          appendPageAnnotation(pdfDoc, page, inkRef);
+        }
+      } else {
+        const svgPath = buildPdfCompatibleInkPath({
+          points: ann.payload.points,
+          strokeWidthNorm: ann.payload.strokeWidth,
+          pageWidth: pageW,
+          pageHeight: pageH,
+        });
+        if (svgPath) {
+          page.drawSvgPath(svgPath, {
+            x: 0,
+            y: pageH,
+            color: rgb(r, g, b),
+            opacity: ann.payload.opacity,
+          });
+        }
+      }
+
       strokesDrawn += 1;
+      exportedAnnotations.push(ann);
     }
   }
 
-  // 4. Optional Study Notes & Quotes Appendix Pages
+  // Also preserve standalone margin notes in the editable Lumina sidecar
+  for (const ann of active) {
+    if (ann.type === 'note') {
+      exportedAnnotations.push(ann);
+    }
+  }
+
+  // Embed Lumina Editable Sidecar Manifest inside the PDF
+  if (keepEditable && exportedAnnotations.length > 0) {
+    const manifest: LuminaSidecarManifest = {
+      version: 1,
+      documentTitle,
+      originalPageCount,
+      exportedAt: new Date().toISOString(),
+      annotations: exportedAnnotations,
+    };
+    const encodedManifest = new TextEncoder().encode(JSON.stringify(manifest));
+      const manifestBytes = new Uint8Array(encodedManifest.length);
+      manifestBytes.set(encodedManifest);
+
+    await pdfDoc.attach(manifestBytes, LUMINA_SIDECAR_FILENAME, {
+      mimeType: 'application/json',
+      description: 'Lumina editable annotations manifest',
+    });
+  }
+
+  // 4. Optional Study Notes Appendix
   let notesExported = 0;
   if (options.includeNotesAppendix) {
     const noted = active

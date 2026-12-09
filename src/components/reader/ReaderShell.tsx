@@ -140,6 +140,10 @@ export function ReaderShell({
     (s) => s.softDeleteAnnotation,
   );
   const applyRemoteDelta = useAnnotationsStore((s) => s.applyRemoteDelta);
+  const canUndo = useAnnotationsStore((s) => s.undoStack.length > 0);
+  const canRedo = useAnnotationsStore((s) => s.redoStack.length > 0);
+  const undoAnnotation = useAnnotationsStore((s) => s.undo);
+  const redoAnnotation = useAnnotationsStore((s) => s.redo);
 
   const effectiveUserId = docRecord?.userId ?? LOCAL_DEMO_USER_ID;
 
@@ -573,10 +577,30 @@ export function ReaderShell({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.metaKey || event.ctrlKey || event.altKey) return;
       if (isEditableEventTarget(event.target)) return;
 
       const key = event.key.toLowerCase();
+
+      // Undo / Redo (Cmd/Ctrl+Z, Cmd/Ctrl+Shift+Z, Ctrl+Y)
+      if ((event.metaKey || event.ctrlKey) && !event.altKey) {
+        if (key === 'z') {
+          event.preventDefault();
+          if (event.shiftKey) {
+            redoAnnotation();
+          } else {
+            undoAnnotation();
+          }
+          return;
+        }
+        if (key === 'y') {
+          event.preventDefault();
+          redoAnnotation();
+          return;
+        }
+        return;
+      }
+      if (event.altKey) return;
+
       if (key === 'escape') {
         window.getSelection()?.removeAllRanges();
         setSelectedAnnotationId(null);
@@ -592,6 +616,8 @@ export function ReaderShell({
       } else if (key === 'h') {
         setActiveTool('highlight');
         setActiveMarkupStyle('highlight');
+      } else if (key === 'a') {
+        setActiveTool('area');
       } else if (key === 'u') {
         setActiveTool('highlight');
         setActiveMarkupStyle('underline');
@@ -632,12 +658,14 @@ export function ReaderShell({
     handleColorShortcutOrPick,
     handleTriggerImagePicker,
     handleZoomChange,
+    redoAnnotation,
     setActiveMarkupStyle,
     setActiveTool,
     setSelectedAnnotationId,
     softDeleteAnnotation,
     toggleLeftRail,
     toggleNotesDrawer,
+    undoAnnotation,
   ]);
 
   const theme = READER_THEMES[themeMode];
@@ -842,6 +870,10 @@ export function ReaderShell({
           notesDrawerOpen={notesDrawerOpen}
           autoTucked={toolbarTucked}
           isTouchDevice={isTouchDevice}
+          canUndo={canUndo}
+          canRedo={canRedo}
+          onUndo={() => undoAnnotation()}
+          onRedo={() => redoAnnotation()}
           onSelectTool={setActiveTool}
           onSelectMarkupStyle={setActiveMarkupStyle}
           onTriggerImagePicker={handleTriggerImagePicker}

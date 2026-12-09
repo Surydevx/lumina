@@ -48,6 +48,7 @@ export function ExportPdfModal({
   const [includeImages, setIncludeImages] = useState(true);
   const [includeInk, setIncludeInk] = useState(true);
   const [includeNotesAppendix, setIncludeNotesAppendix] = useState(true);
+  const [keepEditableInLumina, setKeepEditableInLumina] = useState(true);
 
   const [exporting, setExporting] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -88,6 +89,7 @@ export function ExportPdfModal({
           includeImages,
           includeInk,
           includeNotesAppendix,
+          keepEditableInLumina,
           onProgress: (pct, label) => {
             setProgress(pct);
             setStage(label);
@@ -199,6 +201,21 @@ export function ExportPdfModal({
             </span>
             <span className="font-mono text-[11px] text-zinc-400">
               {counts.notes}
+            </span>
+          </label>
+
+          <label className="flex cursor-pointer items-center justify-between rounded-xl border border-sky-500/30 bg-sky-500/5 px-3 py-2.5 text-xs hover:border-sky-500/50">
+            <span className="flex items-center gap-2.5">
+              <input
+                type="checkbox"
+                checked={keepEditableInLumina}
+                disabled={exporting}
+                onChange={(e) => setKeepEditableInLumina(e.target.checked)}
+                className="h-3.5 w-3.5 rounded accent-sky-400"
+              />
+              <span className="text-sky-200">
+                Keep Editable When Re-Uploaded to Lumina
+              </span>
             </span>
           </label>
         </div>

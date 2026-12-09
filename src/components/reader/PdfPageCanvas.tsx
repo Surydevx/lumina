@@ -7,6 +7,7 @@ import type {
 } from 'pdfjs-dist/types/src/display/api';
 import { toast } from 'sonner';
 import { AnnotationPopover } from '@/components/reader/AnnotationPopover';
+import { AreaHighlightLayer } from '@/components/reader/AreaHighlightLayer';
 import { HighlightLayer } from '@/components/reader/HighlightLayer';
 import { ImageOverlayLayer } from '@/components/reader/ImageOverlayLayer';
 import { InkLayer } from '@/components/reader/InkLayer';
@@ -259,21 +260,25 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
         });
 
         const viewport = page.getViewport({ scale });
-        // Adaptive DPR pixel cap prevents giant A3 / 3x-mobile canvases from stalling CPU
-        const basePixels = Math.max(1, viewport.width * viewport.height);
+        const cssW = Math.max(1, Math.floor(viewport.width));
+        const cssH = Math.max(1, Math.floor(viewport.height));
+
+        const basePixels = cssW * cssH;
         const budgetDpr = Math.sqrt(MAX_CANVAS_PIXELS / basePixels);
+        const deviceDpr = window.devicePixelRatio || 1;
         const dpr = Math.max(
           1,
-          Math.min(window.devicePixelRatio || 1, MAX_RENDER_DPR, budgetDpr),
+          Math.min(Math.max(deviceDpr, 1.5), MAX_RENDER_DPR, budgetDpr),
         );
 
         const ctx = canvas.getContext('2d', { alpha: false });
         if (!ctx || cancelled) return;
 
-        canvas.width = Math.max(1, Math.floor(viewport.width * dpr));
-        canvas.height = Math.max(1, Math.floor(viewport.height * dpr));
-        canvas.style.width = `${viewport.width}px`;
-        canvas.style.height = `${viewport.height}px`;
+        canvas.width = Math.round(cssW * dpr);
+        canvas.height = Math.round(cssH * dpr);
+        canvas.style.width = `${cssW}px`;
+        canvas.style.height = `${cssH}px`;
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
 
         activeRenderTask = page.render({
           canvasContext: ctx,
@@ -685,6 +690,16 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
             onOpenNoteDrawer={onOpenNoteDrawer}
           />
         </div>
+
+        {/* Layer 4.5 (z-[45]): Formula / Area Box Highlight Tool (`A`) */}
+        <AreaHighlightLayer
+          documentId={documentId}
+          userId={userId}
+          pageNumber={pageNumber}
+          active={activeTool === 'area'}
+          activeColor={activeHighlightColor}
+          onCreated={(id) => onSelectAnnotation(id)}
+        />
 
         {/* Layer 5 (z-50): Pressure-Aware Vector Ink & Stroke Eraser SVG Layer */}
         <div

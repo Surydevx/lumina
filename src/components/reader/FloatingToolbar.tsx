@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import {
   BookOpen,
+  BoxSelect,
   ChevronLeft,
   ChevronRight,
   Eraser,
@@ -15,9 +16,11 @@ import {
   PanelRight,
   PenTool,
   Plus,
+  Redo2,
   Strikethrough,
   Sun,
   Underline,
+  Undo2,
 } from 'lucide-react';
 import { Separator } from '@/components/ui/separator';
 import {
@@ -50,6 +53,10 @@ interface FloatingToolbarProps {
   notesDrawerOpen: boolean;
   autoTucked: boolean;
   isTouchDevice: boolean;
+  canUndo: boolean;
+  canRedo: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
   onSelectTool: (tool: ReaderTool) => void;
   onSelectMarkupStyle: (style: TextMarkupStyle) => void;
   onTriggerImagePicker: () => void;
@@ -76,6 +83,12 @@ const TOOL_BUTTONS: ReadonlyArray<{
     label: 'Markup Mode',
     shortcut: 'H',
     icon: Highlighter,
+  },
+  {
+    tool: 'area',
+    label: 'Formula / Area Box',
+    shortcut: 'A',
+    icon: BoxSelect,
   },
   { tool: 'pen', label: 'Vector Ink Pen', shortcut: 'P', icon: PenTool },
   { tool: 'eraser', label: 'Stroke Eraser', shortcut: 'E', icon: Eraser },
@@ -126,6 +139,10 @@ export function FloatingToolbar({
   notesDrawerOpen,
   autoTucked,
   isTouchDevice,
+  canUndo,
+  canRedo,
+  onUndo,
+  onRedo,
   onSelectTool,
   onSelectMarkupStyle,
   onTriggerImagePicker,
@@ -172,8 +189,8 @@ export function FloatingToolbar({
         onMouseLeave={() => onHoverChange(false)}
         className="pointer-events-none fixed inset-x-0 bottom-3 z-40 flex flex-col items-center gap-2 px-2 pb-[env(safe-area-inset-bottom)] sm:bottom-4 sm:px-3"
       >
-        {/* Contextual Highlight / Underline / Strikethrough Sub-Pill */}
-        {activeTool === 'highlight' && (
+        {/* Contextual Highlight / Underline / Strikethrough / Area Sub-Pill */}
+        {(activeTool === 'highlight' || activeTool === 'area') && (
           <div
             className={cn(
               'pointer-events-auto flex items-center gap-2 rounded-2xl border px-2.5 py-1.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] animate-in fade-in-0 slide-in-from-bottom-2 zoom-in-95 duration-200',
@@ -352,6 +369,47 @@ export function FloatingToolbar({
                 </Tooltip>
               );
             })}
+          </div>
+
+          <Separator orientation="vertical" className="mx-0.5 h-5 opacity-35" />
+
+          {/* Undo / Redo Buttons */}
+          <div className="flex items-center gap-0.5">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  disabled={!canUndo}
+                  onClick={onUndo}
+                  aria-label="Undo last annotation"
+                  className={cn(
+                    'flex h-8 w-7 shrink-0 items-center justify-center rounded-xl transition-all duration-150 hover:scale-105 active:scale-90 disabled:pointer-events-none disabled:opacity-25',
+                    theme.toolbarButton,
+                  )}
+                >
+                  <Undo2 className="h-3.5 w-3.5" />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent>Undo (Ctrl/⌘Z)</TooltipContent>
+            </Tooltip>
+
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  disabled={!canRedo}
+                  onClick={onRedo}
+                  aria-label="Redo annotation"
+                  className={cn(
+                    'flex h-8 w-7 shrink-0 items-center justify-center rounded-xl transition-all duration-150 hover:scale-105 active:scale-90 disabled:pointer-events-none disabled:opacity-25',
+                    theme.toolbarButton,
+                  )}
+                >
+                  <Redo2 className="h-3.5 w-3.5" />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent>Redo (Ctrl/⌘⇧Z)</TooltipContent>
+            </Tooltip>
           </div>
 
           <Separator orientation="vertical" className="mx-0.5 h-5 opacity-35" />

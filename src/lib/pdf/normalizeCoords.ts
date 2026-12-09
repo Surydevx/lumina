@@ -105,9 +105,9 @@ function coalesceSameLineRectsWithinSelection(
 ): NormalizedRect[] {
   if (rects.length <= 1) return rects;
 
-  // Process taller base glyphs before tiny superscripts/subscripts so line bands anchor accurately
+  // Tallest glyphs first so base letters/operators anchor line bands before small superscripts/subscripts
   const sorted = [...rects].sort(
-    (a, b) => a.y - b.y || b.height - a.height || a.x - b.x,
+    (a, b) => b.height - a.height || a.y - b.y || a.x - b.x,
   );
   const lines: LineBucket[] = [];
 
@@ -199,6 +199,7 @@ function coalesceSameLineRectsWithinSelection(
     merged.push(current);
   }
 
+  merged.sort((a, b) => a.y - b.y || a.x - b.x);
   return merged;
 }
 
