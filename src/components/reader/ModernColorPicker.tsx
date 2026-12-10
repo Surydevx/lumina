@@ -9,6 +9,7 @@ interface ModernColorPickerProps {
   value: string;
   onChange: (hex: string) => void;
   align?: 'center' | 'right';
+  dockedMobile?: boolean;
 }
 
 function hslToHex(h: number, s: number, l: number): string {
@@ -52,6 +53,7 @@ export function ModernColorPicker({
   value,
   onChange,
   align = 'center',
+  dockedMobile = false,
 }: ModernColorPickerProps) {
   const [open, setOpen] = useState(false);
   const [hue, setHue] = useState(() => hexToHue(value));
@@ -111,8 +113,13 @@ export function ModernColorPicker({
       {open && (
         <div
           className={cn(
-            'absolute bottom-[calc(100%+10px)] z-50 w-56 rounded-2xl border border-zinc-800 bg-zinc-950/98 p-3 text-zinc-100 shadow-[0_18px_50px_rgba(0,0,0,0.8)] backdrop-blur-xl animate-in fade-in-0 zoom-in-95 slide-in-from-bottom-1 duration-150',
-            align === 'right' ? 'right-0' : 'left-1/2 -translate-x-1/2',
+            'z-50 rounded-2xl border border-zinc-800 bg-zinc-950/98 p-3 text-zinc-100 shadow-[0_18px_50px_rgba(0,0,0,0.8)] backdrop-blur-xl animate-in fade-in-0 zoom-in-95 slide-in-from-bottom-1 duration-150',
+            dockedMobile
+              ? 'fixed inset-x-4 bottom-[152px] mx-auto w-64 max-w-[calc(100vw-2rem)]'
+              : cn(
+                  'absolute bottom-[calc(100%+10px)] w-56',
+                  align === 'right' ? 'right-0' : 'left-1/2 -translate-x-1/2',
+                ),
           )}
         >
           {/* 12 Modern Curated Swatches */}

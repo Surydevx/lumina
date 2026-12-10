@@ -58,6 +58,7 @@ export function ResizableImageNode({
   const rafRef = useRef<number | null>(null);
   const pendingRectRef = useRef<NormalizedRect | null>(null);
   const [imageUrl, setImageUrl] = useState<string | null>(null);
+  const [isResizing, setIsResizing] = useState(false);
 
   const interactionRef = useRef<
     | {
@@ -104,8 +105,13 @@ export function ResizableImageNode({
   const pageAspectRatio = pageWidth / Math.max(1, pageHeight);
 
   const handleStartDrag = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (!interactive) return;
+    if (!interactive || !event.isPrimary) return;
     if (event.pointerType === 'mouse' && event.button !== 0) return;
+
+    // On phones/tablets, let 1-finger scroll pass right over unselected images (tap first to select!)
+    if (event.pointerType === 'touch' && !isSelected) {
+      return;
+    }
 
     event.stopPropagation();
     event.preventDefault();
@@ -125,12 +131,13 @@ export function ResizableImageNode({
     corner: ResizeCorner,
     event: React.PointerEvent<HTMLButtonElement>,
   ) => {
-    if (!interactive) return;
+    if (!interactive || !event.isPrimary) return;
     if (event.pointerType === 'mouse' && event.button !== 0) return;
 
     event.stopPropagation();
     event.preventDefault();
     onSelect(annotation.id);
+    setIsResizing(true);
 
     event.currentTarget.setPointerCapture(event.pointerId);
     interactionRef.current = {
@@ -205,6 +212,7 @@ export function ResizableImageNode({
     const finalRect = pendingRectRef.current;
     interactionRef.current = null;
     pendingRectRef.current = null;
+    setIsResizing(false);
 
     const el = nodeRef.current;
     if (el) {
@@ -246,12 +254,13 @@ export function ResizableImageNode({
         willChange: 'transform',
       }}
       className={cn(
-        'group absolute touch-none select-none rounded-[4px]',
+        'group absolute select-none rounded-[4px]',
+        isSelected ? 'touch-none' : 'touch-pan-x touch-pan-y',
         interactive
           ? 'pointer-events-auto cursor-grab active:cursor-grabbing'
           : 'pointer-events-none',
         isSelected
-          ? 'ring-2 ring-sky-400 shadow-[0_10px_30px_rgba(0,0,0,0.45)]'
+          ? 'ring-2 ring-sky-400'
           : 'hover:ring-1 hover:ring-sky-400/60',
       )}
     >
@@ -268,58 +277,58 @@ export function ResizableImageNode({
         </div>
       )}
 
-      {isSelected && interactive && (
-        <>
-          <div
-            onPointerDown={(e) => e.stopPropagation()}
-            onPointerUp={(e) => e.stopPropagation()}
-            onClick={(e) => e.stopPropagation()}
-            className="absolute -top-10 left-1/2 z-50 flex -translate-x-1/2 items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950/95 px-1.5 py-1 text-zinc-100 shadow-lg"
+      {isSelected && interactive && !isResizing && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          onPointerUp={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+          className="absolute -top-10 left-1/2 z-50 flex -translate-x-1/2 items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950/95 px-1.5 py-1 text-zinc-100 shadow-lg"
+        >
+          <span className="flex items-center gap-1 px-1 font-mono text-[10px] text-zinc-400">
+            <Move className="h-3 w-3" />
+            Drag
+          </span>
+          <span className="h-3.5 w-[1px] bg-zinc-800" />
+          <button
+            type="button"
+            title="Open note in Margin Drawer"
+            aria-label="Edit image note"
+            onClick={() => onOpenNoteDrawer(annotation.id)}
+            className="flex h-6 w-6 items-center justify-center rounded text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-white"
           >
-            <span className="flex items-center gap-1 px-1 font-mono text-[10px] text-zinc-400">
-              <Move className="h-3 w-3" />
-              Drag
-            </span>
-            <span className="h-3.5 w-[1px] bg-zinc-800" />
-            <button
-              type="button"
-              title="Open note in Margin Drawer"
-              aria-label="Edit image note"
-              onClick={() => onOpenNoteDrawer(annotation.id)}
-              className="flex h-6 w-6 items-center justify-center rounded text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-white"
-            >
-              <MessageSquareText className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              title="Delete image (Del)"
-              aria-label="Delete image annotation"
-              onClick={() => onDelete(annotation.id)}
-              className="flex h-6 w-6 items-center justify-center rounded text-red-400 transition-colors hover:bg-red-500/20 hover:text-red-300"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-            </button>
-          </div>
-
-          {CORNERS.map(({ corner, className, label }) => (
-            <button
-              key={corner}
-              type="button"
-              aria-label={label}
-              data-resize-handle={corner}
-              onPointerDown={(e) => handleStartResize(corner, e)}
-              onPointerMove={handlePointerMove}
-              onPointerUp={handlePointerEnd}
-              onPointerCancel={handlePointerEnd}
-              onClick={(e) => e.stopPropagation()}
-              className={cn(
-                'absolute z-50 h-5 w-5 touch-none rounded-full border-2 border-zinc-950 bg-sky-400 shadow-md transition-transform hover:scale-125 sm:h-3.5 sm:w-3.5 sm:border',
-                className,
-              )}
-            />
-          ))}
-        </>
+            <MessageSquareText className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            title="Delete image (Del)"
+            aria-label="Delete image annotation"
+            onClick={() => onDelete(annotation.id)}
+            className="flex h-6 w-6 items-center justify-center rounded text-red-400 transition-colors hover:bg-red-500/20 hover:text-red-300"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </button>
+        </div>
       )}
+
+      {isSelected &&
+        interactive &&
+        CORNERS.map(({ corner, className, label }) => (
+          <button
+            key={corner}
+            type="button"
+            aria-label={label}
+            data-resize-handle={corner}
+            onPointerDown={(e) => handleStartResize(corner, e)}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerEnd}
+            onPointerCancel={handlePointerEnd}
+            onClick={(e) => e.stopPropagation()}
+            className={cn(
+              'absolute z-50 h-5 w-5 touch-none rounded-full border-2 border-zinc-950 bg-sky-400 shadow-md transition-transform hover:scale-125 sm:h-3.5 sm:w-3.5 sm:border',
+              className,
+            )}
+          />
+        ))}
     </div>
   );
 }

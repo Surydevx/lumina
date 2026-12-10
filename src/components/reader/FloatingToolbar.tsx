@@ -7,6 +7,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Eraser,
+  Hand,
   Highlighter,
   ImagePlus,
   Minus,
@@ -78,6 +79,7 @@ const TOOL_BUTTONS: ReadonlyArray<{
   icon: typeof MousePointer2;
 }> = [
   { tool: 'select', label: 'Select Text', shortcut: 'V', icon: MousePointer2 },
+  { tool: 'pan', label: 'Pan / Drag Page', shortcut: 'M / Space', icon: Hand },
   {
     tool: 'highlight',
     label: 'Markup Mode',
@@ -241,6 +243,7 @@ export function FloatingToolbar({
               <ModernColorPicker
                 value={activeHighlightColor}
                 onChange={onSelectHighlightColor}
+                dockedMobile={isTouchDevice}
               />
             </div>
           </div>
@@ -274,6 +277,7 @@ export function FloatingToolbar({
               <ModernColorPicker
                 value={activeInkColor}
                 onChange={onSelectInkColor}
+                dockedMobile={isTouchDevice}
               />
             </div>
 

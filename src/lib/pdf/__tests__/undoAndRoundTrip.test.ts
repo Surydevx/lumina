@@ -1,4 +1,4 @@
-import { PDFArray, PDFDocument, PDFName } from 'pdf-lib';
+import { PDFArray, PDFDict, PDFDocument, PDFName } from 'pdf-lib';
 import { afterEach, describe, expect, it } from 'vitest';
 import { resetLuminaDbForTests } from '@/lib/db/dexie';
 import { generateDemoPdfBytes } from '@/lib/pdf/demoPdfGenerator';
@@ -138,6 +138,20 @@ describe('Undo/Redo Engine & Editable Round-Trip PDF Export', () => {
     // Stripping on re-import removes Lumina's /Annots AND trims appendix back to 6 clean pages
     const cleanedBytes = await stripLuminaAnnotationsFromPdf(result.bytes, 6);
     const cleanedDoc = await PDFDocument.load(cleanedBytes);
+
+    // Verify embedded lumina-annotations.json existed on export AND was pruned on strip
+    const exportedNames = exportedDoc.catalog
+      .lookupMaybe(PDFName.of('Names'), PDFDict)
+      ?.lookupMaybe(PDFName.of('EmbeddedFiles'), PDFDict)
+      ?.lookupMaybe(PDFName.of('Names'), PDFArray);
+    expect(exportedNames?.size() ?? 0).toBeGreaterThanOrEqual(2);
+
+    const cleanedNames = cleanedDoc.catalog
+      .lookupMaybe(PDFName.of('Names'), PDFDict)
+      ?.lookupMaybe(PDFName.of('EmbeddedFiles'), PDFDict)
+      ?.lookupMaybe(PDFName.of('Names'), PDFArray);
+    expect(cleanedNames?.size() ?? 0).toBe(0);
+
     expect(cleanedDoc.getPageCount()).toBe(6);
     const annotsAfter = cleanedDoc
       .getPages()[0]

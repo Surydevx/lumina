@@ -7,6 +7,7 @@ export type PdfJsLib = typeof import('pdfjs-dist');
 
 export type PdfSource =
   | { type: 'url'; url: string }
+  | { type: 'blobUrl'; url: string }
   | { type: 'bytes'; data: Uint8Array };
 
 export interface PageNativeSize {
@@ -30,9 +31,9 @@ export interface OutlineNode {
 export const PDF_VIRTUAL_OVERSCAN = 2;
 export const PDF_PAGE_GAP_PX = 20;
 export const MAX_RENDER_DPR = 3.5;
-export const MOBILE_MIN_CANVAS_WIDTH_PX = 1280;
-export const MOBILE_MAX_CANVAS_PIXELS = 4_500_000;
-export const DESKTOP_MAX_CANVAS_PIXELS = 12_000_000;
+export const MOBILE_MIN_CANVAS_WIDTH_PX = 1200;
+export const MOBILE_MAX_CANVAS_PIXELS = 5_000_000;
+export const DESKTOP_MAX_CANVAS_PIXELS = 10_000_000;
 
 let cachedPdfJs: PdfJsLib | null = null;
 
@@ -56,7 +57,7 @@ export async function getPdfJs(): Promise<PdfJsLib> {
 
 /**
  * Loads an immutable PDF document using HTTP Range Requests for remote R2 URLs
- * (`disableAutoFetch: true`) or cloned Uint8Array bytes for IndexedDB blobs.
+ * (`disableAutoFetch: true`), zero-copy local IndexedDB blob URLs, or cloned Uint8Array bytes.
  */
 export async function createPdfLoadingTask(
   source: PdfSource,
@@ -73,7 +74,15 @@ export async function createPdfLoadingTask(
     });
   }
 
-  // Clone buffer so PDF.js worker transfer cannot detach cached ArrayBuffers
+  if (source.type === 'blobUrl') {
+    // Zero-copy local IndexedDB Blob streaming (avoids 3x ArrayBuffer RAM spikes!)
+    return pdfjs.getDocument({
+      url: source.url,
+      disableAutoFetch: false,
+      disableStream: false,
+    });
+  }
+
   const cloned = new Uint8Array(source.data);
   return pdfjs.getDocument({
     data: cloned,
@@ -103,16 +112,20 @@ export function computePageMetrics(params: {
 
   const safeNativeW = Math.max(1, nativeWidth);
   const safeNativeH = Math.max(1, nativeHeight);
-  const safeZoom = Math.min(3.0, Math.max(0.5, zoomLevel));
+  const safeZoom = Math.min(3.5, Math.max(0.5, zoomLevel));
 
   const availableWidth = Math.max(260, viewportWidth - horizontalPadding);
   const baseWidth = Math.min(availableWidth, maxBaseWidth);
-  const baseScale = baseWidth / safeNativeW;
-  const scale = baseScale * safeZoom;
+  const rawScale = (baseWidth / safeNativeW) * safeZoom;
+
+  // Snap scale directly to exact cssWidth so PDF.js TextLayer & canvas align to 0.0px drift
+  const cssWidth = Math.round(safeNativeW * rawScale);
+  const scale = cssWidth / safeNativeW;
+  const cssHeight = Math.round(safeNativeH * scale);
 
   return {
-    cssWidth: Math.round(safeNativeW * scale),
-    cssHeight: Math.round(safeNativeH * scale),
+    cssWidth,
+    cssHeight,
     scale,
   };
 }

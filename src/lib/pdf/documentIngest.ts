@@ -147,6 +147,7 @@ export async function ingestUploadedPdfFile(params: {
             const imgBlob = embeddedImageBlobs[orig.id];
             if (imgBlob) {
               const newBlobKey = `blob:image:${newAnnId}`;
+              const newR2Key = `${userId}/${documentId}/images/${newAnnId}.webp`;
               registerOptimisticBlobUrl(newBlobKey, imgBlob);
               await db.localBlobs.put({
                 key: newBlobKey,
@@ -155,18 +156,33 @@ export async function ingestUploadedPdfFile(params: {
                 mimeType: imgBlob.type || 'image/png',
                 blob: imgBlob,
                 uploadedToR2: false,
-                r2Key: `${userId}/${documentId}/images/${newAnnId}.webp`,
+                r2Key: newR2Key,
+                createdAt: now,
+              });
+              await db.syncQueue.add({
+                entityType: 'blob',
+                entityId: newBlobKey,
+                documentId,
+                operation: 'upload_blob',
+                payload: {
+                  localBlobKey: newBlobKey,
+                  r2Key: newR2Key,
+                  kind: 'image',
+                  mimeType: imgBlob.type || 'image/png',
+                  assetId: newAnnId,
+                },
+                retryCount: 0,
                 createdAt: now,
               });
               nextPayload = {
                 ...orig.payload,
                 localBlobKey: newBlobKey,
-                r2Key: `${userId}/${documentId}/images/${newAnnId}.webp`,
+                r2Key: newR2Key,
               };
             }
           }
 
-          restoredAnnotations.push({
+          const restored: AnnotationRecord = {
             ...orig,
             id: newAnnId,
             documentId,
@@ -174,9 +190,22 @@ export async function ingestUploadedPdfFile(params: {
             payload: nextPayload,
             deletedAt: null,
             updatedAt: now,
-          });
+          };
+          restoredAnnotations.push(restored);
         }
+
         await db.annotations.bulkPut(restoredAnnotations);
+        await db.syncQueue.bulkAdd(
+          restoredAnnotations.map((rec) => ({
+            entityType: 'annotation' as const,
+            entityId: rec.id,
+            documentId,
+            operation: 'upsert' as const,
+            payload: rec as unknown as Record<string, unknown>,
+            retryCount: 0,
+            createdAt: now,
+          })),
+        );
       }
 
       await db.syncQueue.add({

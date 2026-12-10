@@ -15,7 +15,6 @@ import {
   SelectionPopover,
   type SelectionDraft,
 } from '@/components/reader/SelectionPopover';
-import { useVisualViewportScale } from '@/lib/hooks/useVisualViewportScale';
 import {
   clientPointToNormalized,
   domRectsToNormalized,
@@ -23,9 +22,18 @@ import {
   hitTestHighlightAnnotations,
 } from '@/lib/pdf/normalizeCoords';
 import {
+  buildPageCacheKey,
+  getCachedPageCanvas,
+  getCachedTextContent,
+  setCachedTextContent,
+  takeCachedPageCanvas,
+} from '@/lib/pdf/pageRenderCache';
+import {
   DESKTOP_MAX_CANVAS_PIXELS,
   getPdfJs,
+  MAX_RENDER_DPR,
   MOBILE_MAX_CANVAS_PIXELS,
+  MOBILE_MIN_CANVAS_WIDTH_PX,
   type PageNativeSize,
   type PdfJsLib,
 } from '@/lib/pdf/pdfWorker';
@@ -45,6 +53,8 @@ import type {
 } from '@/types/domain';
 
 type PdfTextLayerInstance = InstanceType<PdfJsLib['TextLayer']>;
+type PdfPageProxy = Awaited<ReturnType<PDFDocumentProxy['getPage']>>;
+type PdfPageViewport = ReturnType<PdfPageProxy['getViewport']>;
 
 interface PdfPageCanvasProps {
   documentId: string;
@@ -62,6 +72,7 @@ interface PdfPageCanvasProps {
   activeInkWidth: number;
   selectedAnnotationId: string | null;
   isTouchDevice: boolean;
+  isPanningMode: boolean;
   onSelectAnnotation: (annotationId: string | null) => void;
   onChangeMarkupStyle: (style: TextMarkupStyle) => void;
   onOpenNoteDrawer: (annotationId: string) => void;
@@ -100,6 +111,7 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
   activeInkWidth,
   selectedAnnotationId,
   isTouchDevice,
+  isPanningMode,
   onSelectAnnotation,
   onChangeMarkupStyle,
   onOpenNoteDrawer,
@@ -115,11 +127,10 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
     y: number;
     active: boolean;
   }>({ x: 0, y: 0, active: false });
+  const anyPointerDownRef = useRef(false);
   const touchSelectionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
   );
-
-  const visualViewportScale = useVisualViewportScale(isTouchDevice);
 
   const [rendered, setRendered] = useState(false);
   const [isDragOverImage, setIsDragOverImage] = useState(false);
@@ -142,11 +153,12 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
   const theme = READER_THEMES[themeMode];
   const canvasFilterClass = getCanvasThemeFilterClass(themeMode);
   const textInteractionEnabled =
-    activeTool === 'select' || activeTool === 'highlight';
+    !isPanningMode && (activeTool === 'select' || activeTool === 'highlight');
   const imageInteractionEnabled =
-    activeTool === 'select' ||
-    activeTool === 'highlight' ||
-    activeTool === 'image';
+    !isPanningMode &&
+    (activeTool === 'select' ||
+      activeTool === 'highlight' ||
+      activeTool === 'image');
   const pageAspectRatio = cssWidth / Math.max(1, cssHeight);
 
   // Release canvas GPU/VRAM backing buffer on unmount
@@ -197,8 +209,25 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
     };
   }, [pageNumber]);
 
+  useEffect(() => {
+    const markDown = () => {
+      anyPointerDownRef.current = true;
+    };
+    const markUp = () => {
+      anyPointerDownRef.current = false;
+    };
+    window.addEventListener('pointerdown', markDown, { passive: true });
+    window.addEventListener('pointerup', markUp, { passive: true });
+    window.addEventListener('pointercancel', markUp, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', markDown);
+      window.removeEventListener('pointerup', markUp);
+      window.removeEventListener('pointercancel', markUp);
+    };
+  }, []);
+
   // On Android/iOS touchscreens, adjusting OS selection handles fires `selectionchange`
-  // without firing pointerup on TextLayer. Sync cleanly with a 180ms debounce!
+  // without firing pointerup on TextLayer. Wait until finger lifts (240ms debounce).
   useEffect(() => {
     if (!textInteractionEnabled) return;
 
@@ -215,13 +244,14 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
         clearTimeout(touchSelectionTimerRef.current);
       }
       touchSelectionTimerRef.current = setTimeout(() => {
+        if (anyPointerDownRef.current) return;
         const draft = extractSelectionDraftForPage();
         if (draft) {
           onSelectAnnotation(null);
           setOpenNoteForId(null);
           setSelectionDraft(draft);
         }
-      }, 180);
+      }, 240);
     };
 
     document.addEventListener('selectionchange', onSelectionChange);
@@ -238,23 +268,115 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
     textInteractionEnabled,
   ]);
 
-  // Hi-DPI Canvas + Priority Staggered Render Pipeline (crisp on phones & pinch-zoom, fast on A3)
+  // Double-buffered offscreen render + 0ms LRU cache + cached TextContent
   useEffect(() => {
     let cancelled = false;
     let activeRenderTask: RenderTask | null = null;
     let activeTextLayer: PdfTextLayerInstance | null = null;
     let startTimer: ReturnType<typeof setTimeout> | null = null;
     let textLayerTimer: ReturnType<typeof setTimeout> | null = null;
+    let activeOffscreen: HTMLCanvasElement | null = null;
 
-    const distFromCurrent = Math.abs(
-      pageNumber - useReaderStore.getState().currentPage,
-    );
-    const staggerMs = distFromCurrent === 0 ? 0 : Math.min(220, distFromCurrent * 110);
+    const coarsePointer =
+      typeof window !== 'undefined' &&
+      window.matchMedia('(pointer: coarse)').matches;
+    const hardwareDpr =
+      typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+
+    const basePixels = Math.max(1, cssWidth * cssHeight);
+    const maxPixels = coarsePointer
+      ? MOBILE_MAX_CANVAS_PIXELS
+      : DESKTOP_MAX_CANVAS_PIXELS;
+    const budgetDpr = Math.sqrt(maxPixels / basePixels);
+
+    // Crisp native OLED alignment + >= 1200px min backing width on narrow phones
+    const minWidthDpr =
+      coarsePointer && cssWidth < 500
+        ? MOBILE_MIN_CANVAS_WIDTH_PX / Math.max(1, cssWidth)
+        : 1.5;
+    const targetDpr = Math.max(hardwareDpr, minWidthDpr);
+    const dpr = Math.max(1, Math.min(targetDpr, MAX_RENDER_DPR, budgetDpr));
+    const dprBucket = Math.round(dpr * 10);
+    const cacheKey = buildPageCacheKey(documentId, pageNumber, cssWidth, dprBucket);
+
+    async function mountTextLayer(
+      pdfjs: PdfJsLib,
+      page: PdfPageProxy,
+      cssViewport: PdfPageViewport,
+    ) {
+      const textContainer = textLayerRef.current;
+      if (!textContainer || cancelled) return;
+
+      let textContent = getCachedTextContent(documentId, pageNumber);
+      if (!textContent) {
+        textContent = await page.getTextContent();
+        if (cancelled) return;
+        setCachedTextContent(documentId, pageNumber, textContent);
+      }
+
+      textContainer.replaceChildren();
+      textContainer.style.width = `${cssViewport.width}px`;
+      textContainer.style.height = `${cssViewport.height}px`;
+      textContainer.style.setProperty(
+        '--scale-factor',
+        String(cssViewport.scale),
+      );
+      textContainer.style.setProperty(
+        '--total-scale-factor',
+        String(cssViewport.scale),
+      );
+
+      activeTextLayer = new pdfjs.TextLayer({
+        textContentSource: textContent,
+        container: textContainer,
+        viewport: cssViewport,
+      });
+
+      await activeTextLayer.render();
+      if (cancelled) return;
+
+      const endOfContent = document.createElement('div');
+      endOfContent.className = 'endOfContent';
+      textContainer.append(endOfContent);
+    }
 
     async function renderPage() {
-      const canvas = canvasRef.current;
-      const textContainer = textLayerRef.current;
-      if (!canvas || !textContainer || cancelled) return;
+      const visibleCanvas = canvasRef.current;
+      if (!visibleCanvas || cancelled) return;
+
+      // 0ms Instant Cache Hit — going Page 2 -> Page 1 NEVER reloads or flashes!
+      const cached = getCachedPageCanvas(cacheKey);
+      if (cached) {
+        const ctx = visibleCanvas.getContext('2d', { alpha: false });
+        if (ctx) {
+          visibleCanvas.width = cached.canvas.width;
+          visibleCanvas.height = cached.canvas.height;
+          visibleCanvas.style.width = `${cached.cssWidth}px`;
+          visibleCanvas.style.height = `${cached.cssHeight}px`;
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.drawImage(cached.canvas, 0, 0);
+          setRendered(true);
+
+          textLayerTimer = setTimeout(() => {
+            void (async () => {
+              if (cancelled) return;
+              try {
+                const [pdfjs, page] = await Promise.all([
+                  getPdfJs(),
+                  pdfDoc.getPage(pageNumber),
+                ]);
+                if (cancelled) return;
+                await mountTextLayer(pdfjs, page, page.getViewport({ scale }));
+              } catch (err) {
+                if (!cancelled && !isCancelledPdfError(err)) {
+                  console.error(`[PdfPageCanvas] TextLayer error:`, err);
+                }
+              }
+            })();
+          }, 0);
+          return;
+        }
+      }
 
       try {
         const [pdfjs, page] = await Promise.all([
@@ -270,86 +392,47 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
         });
 
         const cssViewport = page.getViewport({ scale });
-        const cssW = Math.max(1, Math.round(cssViewport.width));
-        const cssH = Math.max(1, Math.round(cssViewport.height));
-
-        const basePixels = cssW * cssH;
-        const maxPixels = isTouchDevice
-          ? visualViewportScale > 1.15
-            ? 8_500_000
-            : MOBILE_MAX_CANVAS_PIXELS
-          : DESKTOP_MAX_CANVAS_PIXELS;
-        const budgetDpr = Math.sqrt(maxPixels / basePixels);
-        const hardwareDpr = window.devicePixelRatio || 1;
-
-        // Exact hardware OLED pixel alignment * pinch-zoom factor (zero bilinear fuzz!)
-        const targetDpr = isTouchDevice
-          ? hardwareDpr * visualViewportScale
-          : Math.max(hardwareDpr, 2);
-        const dpr = Math.max(1, Math.min(targetDpr, 4.5, budgetDpr));
-
-        // Rasterize at full physical scale so PDF.js subdivides curves & hints fonts crisply
         const renderViewport = page.getViewport({ scale: scale * dpr });
 
-        const ctx = canvas.getContext('2d', { alpha: false });
-        if (!ctx || cancelled) return;
+        // Double-buffer: render onto an offscreen canvas so the visible canvas NEVER wipes blank!
+        const offscreen = document.createElement('canvas');
+        activeOffscreen = offscreen;
+        offscreen.width = Math.max(1, Math.round(renderViewport.width));
+        offscreen.height = Math.max(1, Math.round(renderViewport.height));
 
-        canvas.width = Math.max(1, Math.round(renderViewport.width));
-        canvas.height = Math.max(1, Math.round(renderViewport.height));
-        canvas.style.width = `${cssW}px`;
-        canvas.style.height = `${cssH}px`;
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        const offCtx = offscreen.getContext('2d', { alpha: false });
+        if (!offCtx || cancelled) return;
 
         activeRenderTask = page.render({
-          canvasContext: ctx,
+          canvasContext: offCtx,
           viewport: renderViewport,
         });
 
         await activeRenderTask.promise;
         if (cancelled) return;
 
+        // Atomic 1-frame swap onto visible canvas
+        const visCtx = visibleCanvas.getContext('2d', { alpha: false });
+        if (visCtx) {
+          visibleCanvas.width = offscreen.width;
+          visibleCanvas.height = offscreen.height;
+          visibleCanvas.style.width = `${cssWidth}px`;
+          visibleCanvas.style.height = `${cssHeight}px`;
+          visCtx.setTransform(1, 0, 0, 1, 0, 0);
+          visCtx.drawImage(offscreen, 0, 0);
+        }
+
+        // Hand offscreen buffer straight to byte-budget LRU cache (zero extra copy!)
+        activeOffscreen = null;
+        takeCachedPageCanvas(documentId, cacheKey, offscreen, cssWidth, cssHeight);
         setRendered(true);
 
         textLayerTimer = setTimeout(() => {
-          void (async () => {
-            if (cancelled) return;
-            try {
-              const textContent = await page.getTextContent();
-              if (cancelled) return;
-
-              textContainer.replaceChildren();
-              textContainer.style.width = `${cssW}px`;
-              textContainer.style.height = `${cssH}px`;
-              textContainer.style.setProperty(
-                '--scale-factor',
-                String(cssViewport.scale),
-              );
-              textContainer.style.setProperty(
-                '--total-scale-factor',
-                String(cssViewport.scale),
-              );
-
-              activeTextLayer = new pdfjs.TextLayer({
-                textContentSource: textContent,
-                container: textContainer,
-                viewport: cssViewport,
-              });
-
-              await activeTextLayer.render();
-              if (cancelled) return;
-
-              const endOfContent = document.createElement('div');
-              endOfContent.className = 'endOfContent';
-              textContainer.append(endOfContent);
-            } catch (err) {
-              if (!cancelled && !isCancelledPdfError(err)) {
-                console.error(
-                  `[PdfPageCanvas] TextLayer failed on page ${pageNumber}:`,
-                  err,
-                );
-              }
+          void mountTextLayer(pdfjs, page, cssViewport).catch((err) => {
+            if (!cancelled && !isCancelledPdfError(err)) {
+              console.error(`[PdfPageCanvas] TextLayer error:`, err);
             }
-          })();
+          });
         }, 16);
       } catch (error) {
         if (!cancelled && !isCancelledPdfError(error)) {
@@ -360,6 +443,15 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
         }
       }
     }
+
+    const hasCacheHit = Boolean(getCachedPageCanvas(cacheKey));
+    const distFromCurrent = Math.abs(
+      pageNumber - useReaderStore.getState().currentPage,
+    );
+    const staggerMs =
+      hasCacheHit || distFromCurrent === 0
+        ? 0
+        : Math.min(320, distFromCurrent * 200);
 
     if (staggerMs === 0) {
       void renderPage();
@@ -375,13 +467,19 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
       if (textLayerTimer) clearTimeout(textLayerTimer);
       if (activeRenderTask) activeRenderTask.cancel();
       if (activeTextLayer) activeTextLayer.cancel();
+      if (activeOffscreen) {
+        activeOffscreen.width = 0;
+        activeOffscreen.height = 0;
+        activeOffscreen = null;
+      }
     };
   }, [
-    isTouchDevice,
+    documentId,
     pdfDoc,
     pageNumber,
+    cssWidth,
+    cssHeight,
     scale,
-    visualViewportScale,
     onMeasureNativeSize,
   ]);
 
@@ -441,7 +539,7 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
         }
       }
 
-      const padding = isTouchDevice ? 0.01 : 0.004;
+      const padding = isTouchDevice ? 0.012 : 0.004;
       return hitTestHighlightAnnotations(normPoint, pageHighlights, padding);
     },
     [isTouchDevice, pageNumber],
@@ -449,15 +547,16 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
 
   /**
    * Deterministic Tap-vs-Drag coordinator:
-   * - Single tap/click (< 6px movement, detail <= 1) prioritizes highlight hit-testing
+   * - Single tap/click (< tapSlop movement, detail <= 1) prioritizes highlight hit-testing
    *   so tapping ANY highlight ALWAYS opens AnnotationPopover reliably.
-   * - Dragging (>= 6px) or double/triple-click opens SelectionPopover or instant markup.
+   * - Dragging (>= tapSlop) or double/triple-click opens SelectionPopover or instant markup.
    */
   const finalizePointerInteraction = useCallback(
     (clientX: number, clientY: number, dragDistance: number, clickCount: number) => {
       if (!textInteractionEnabled) return;
 
-      const isSingleTap = dragDistance < 6 && clickCount <= 1;
+      const tapSlop = isTouchDevice ? 14 : 6;
+      const isSingleTap = dragDistance < tapSlop && clickCount <= 1;
 
       if (isSingleTap) {
         const hit = hitTestExistingHighlight(clientX, clientY);
@@ -496,6 +595,7 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
       commitDraftMarkup,
       extractSelectionDraftForPage,
       hitTestExistingHighlight,
+      isTouchDevice,
       onSelectAnnotation,
       textInteractionEnabled,
     ],
@@ -517,58 +617,25 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
 
       textContainer.classList.add('selecting');
       const end = textContainer.querySelector<HTMLDivElement>('.endOfContent');
-      if (end) {
-        const target = event.target;
-        if (
-          target instanceof HTMLElement &&
-          target !== textContainer &&
-          !target.classList.contains('endOfContent')
-        ) {
-          end.style.top = `${target.offsetTop}px`;
-        }
-        end.classList.add('active');
-      }
+      end?.classList.add('active');
     },
     [textInteractionEnabled],
   );
 
-  const handleTextLayerPointerMove = useCallback(
-    (event: React.PointerEvent<HTMLDivElement>) => {
-      if (!pointerDownRef.current.active) return;
-      const textContainer = textLayerRef.current;
-      const target = event.target;
-      if (
-        !textContainer ||
-        !(target instanceof HTMLElement) ||
-        target === textContainer ||
-        target.classList.contains('endOfContent')
-      ) {
-        return;
-      }
-      const end = textContainer.querySelector<HTMLDivElement>('.endOfContent');
-      if (end) {
-        end.style.top = `${target.offsetTop}px`;
-      }
-    },
-    [],
-  );
-
   useEffect(() => {
+    const clearSelectingUi = () => {
+      const textContainer = textLayerRef.current;
+      if (!textContainer) return;
+      textContainer.classList.remove('selecting');
+      const end = textContainer.querySelector<HTMLDivElement>('.endOfContent');
+      end?.classList.remove('active');
+    };
+
     const onWindowPointerUp = (event: PointerEvent) => {
       if (!pointerDownRef.current.active) return;
       const start = pointerDownRef.current;
       pointerDownRef.current = { x: 0, y: 0, active: false };
-
-      const textContainer = textLayerRef.current;
-      if (textContainer) {
-        textContainer.classList.remove('selecting');
-        const end =
-          textContainer.querySelector<HTMLDivElement>('.endOfContent');
-        if (end) {
-          end.classList.remove('active');
-          end.style.top = '';
-        }
-      }
+      clearSelectingUi();
 
       const dragDistance = Math.hypot(
         event.clientX - start.x,
@@ -586,11 +653,19 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
       });
     };
 
+    // CRITICAL ANDROID FIX: pointercancel happens when OS starts native text selection or scroll.
+    // ONLY reset flags — NEVER clear or finalize selection!
+    const onWindowPointerCancel = () => {
+      if (!pointerDownRef.current.active) return;
+      pointerDownRef.current = { x: 0, y: 0, active: false };
+      clearSelectingUi();
+    };
+
     window.addEventListener('pointerup', onWindowPointerUp);
-    window.addEventListener('pointercancel', onWindowPointerUp);
+    window.addEventListener('pointercancel', onWindowPointerCancel);
     return () => {
       window.removeEventListener('pointerup', onWindowPointerUp);
-      window.removeEventListener('pointercancel', onWindowPointerUp);
+      window.removeEventListener('pointercancel', onWindowPointerCancel);
     };
   }, [finalizePointerInteraction]);
 
@@ -696,7 +771,6 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
         <div
           ref={textLayerRef}
           onPointerDown={handleTextLayerPointerDown}
-          onPointerMove={handleTextLayerPointerMove}
           onContextMenu={(e) => {
             if (isTouchDevice) e.preventDefault();
           }}
@@ -728,7 +802,7 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
           documentId={documentId}
           userId={userId}
           pageNumber={pageNumber}
-          active={activeTool === 'area'}
+          active={!isPanningMode && activeTool === 'area'}
           activeColor={activeHighlightColor}
           onCreated={(id) => onSelectAnnotation(id)}
         />
@@ -744,7 +818,7 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
             pageNumber={pageNumber}
             pageWidth={cssWidth}
             pageHeight={cssHeight}
-            activeTool={activeTool}
+            activeTool={isPanningMode ? 'pan' : activeTool}
             activeInkColor={activeInkColor}
             activeInkWidth={activeInkWidth}
           />

@@ -8,7 +8,6 @@ import {
   useLayoutEffect,
   useRef,
   useState,
-  type ForwardedRef,
 } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type { PDFDocumentProxy } from 'pdfjs-dist/types/src/display/api';
@@ -19,6 +18,7 @@ import {
   type PageNativeSize,
 } from '@/lib/pdf/pdfWorker';
 import { PdfPageCanvas } from '@/components/reader/PdfPageCanvas';
+import { cn } from '@/lib/utils';
 import type {
   NormalizedPoint,
   ReaderTool,
@@ -46,6 +46,7 @@ interface VirtualPdfViewportProps {
   activeInkWidth: number;
   selectedAnnotationId: string | null;
   isTouchDevice: boolean;
+  spacePanning: boolean;
   initialPage?: number;
   onSelectAnnotation: (annotationId: string | null) => void;
   onChangeMarkupStyle: (style: TextMarkupStyle) => void;
@@ -62,7 +63,10 @@ interface VirtualPdfViewportProps {
   onUserScrollActivity?: () => void;
 }
 
-export const VirtualPdfViewport = forwardRef(function VirtualPdfViewport(
+export const VirtualPdfViewport = forwardRef<
+  VirtualPdfViewportHandle,
+  VirtualPdfViewportProps
+>(function VirtualPdfViewport(
   {
     documentId,
     userId,
@@ -77,6 +81,7 @@ export const VirtualPdfViewport = forwardRef(function VirtualPdfViewport(
     activeInkWidth,
     selectedAnnotationId,
     isTouchDevice,
+    spacePanning,
     initialPage = 1,
     onSelectAnnotation,
     onChangeMarkupStyle,
@@ -86,21 +91,52 @@ export const VirtualPdfViewport = forwardRef(function VirtualPdfViewport(
     onPageChange,
     onZoomChange,
     onUserScrollActivity,
-  }: VirtualPdfViewportProps,
-  ref: ForwardedRef<VirtualPdfViewportHandle>,
+  },
+  ref,
 ) {
-  const scrollContainerRef = useRef(null as HTMLDivElement | null);
-  const [viewportWidth, setViewportWidth] = useState(null as number | null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const contentWrapperRef = useRef<HTMLDivElement | null>(null);
+  const [viewportWidth, setViewportWidth] = useState<number | null>(null);
+  const [isDraggingPan, setIsDraggingPan] = useState(false);
 
-  const pageSizesRef = useRef(new Map() as Map<number, PageNativeSize>);
+  const pageSizesRef = useRef<Map<number, PageNativeSize>>(new Map());
   const [, setSizeRevision] = useState(0);
 
   const prevZoomRef = useRef(zoomLevel);
   const initialScrollAppliedRef = useRef(false);
-  const lastReportedPageRef = useRef(initialPage);
-  const scrollRafRef = useRef(null as number | null);
+  const lastReportedPageRef = useRef<number>(initialPage);
+  const scrollRafRef = useRef<number | null>(null);
 
-  // Measure real width synchronously before first PDF canvas paints
+  // Preserves exact X & Y focal point across pinch-zoom and +/- zoom
+  const pendingFocalRef = useRef<{
+    fx: number;
+    fy: number;
+    localX: number;
+    localY: number;
+  } | null>(null);
+
+  // Mouse-only click-drag panning (touch uses hardware-accelerated native 1-finger momentum scroll!)
+  const mousePanRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startScrollLeft: number;
+    startScrollTop: number;
+  } | null>(null);
+
+  // Midpoint-anchored 2-finger vector pinch-to-zoom state
+  const pinchRef = useRef<{
+    startDist: number;
+    startZoom: number;
+    liveScale: number;
+    originX: number;
+    originY: number;
+    localMidX: number;
+    localMidY: number;
+  } | null>(null);
+
+  const isPanningMode = spacePanning || activeTool === 'pan';
+
   useLayoutEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
@@ -144,6 +180,20 @@ export const VirtualPdfViewport = forwardRef(function VirtualPdfViewport(
     [defaultPageSize, measuredWidth, zoomLevel],
   );
 
+  const defaultMetrics = computePageMetrics({
+    nativeWidth: defaultPageSize.width,
+    nativeHeight: defaultPageSize.height,
+    viewportWidth: measuredWidth,
+    zoomLevel,
+  });
+
+  // Explicit scrollable content width so zoomed pages pan left/right cleanly with 1 FINGER!
+  const horizontalPad = measuredWidth < 640 ? 16 : 48;
+  const contentWidth = Math.max(
+    measuredWidth,
+    defaultMetrics.cssWidth + horizontalPad,
+  );
+
   const virtualizer = useVirtualizer({
     count: pdfDoc.numPages,
     getScrollElement: () => scrollContainerRef.current,
@@ -151,6 +201,7 @@ export const VirtualPdfViewport = forwardRef(function VirtualPdfViewport(
     overscan: isTouchDevice || zoomLevel >= 1.75 ? 1 : PDF_VIRTUAL_OVERSCAN,
   });
 
+  // Preserve exact X & Y focal point across zoom & resize (never jumps A3 columns!)
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) {
@@ -158,17 +209,29 @@ export const VirtualPdfViewport = forwardRef(function VirtualPdfViewport(
       return;
     }
 
-    const scrollable = Math.max(1, el.scrollHeight - el.clientHeight);
-    const ratioBefore = el.scrollTop / scrollable;
     const zoomChanged = prevZoomRef.current !== zoomLevel;
     prevZoomRef.current = zoomLevel;
 
+    let focal = pendingFocalRef.current;
+    if (zoomChanged && !focal) {
+      const localX = el.clientWidth / 2;
+      const localY = el.clientHeight / 2;
+      focal = {
+        fx: (el.scrollLeft + localX) / Math.max(1, el.scrollWidth),
+        fy: (el.scrollTop + localY) / Math.max(1, el.scrollHeight),
+        localX,
+        localY,
+      };
+    }
+    pendingFocalRef.current = null;
+
     virtualizer.measure();
 
-    if (zoomChanged) {
+    if (zoomChanged && focal) {
+      const target = focal;
       requestAnimationFrame(() => {
-        const nextScrollable = Math.max(0, el.scrollHeight - el.clientHeight);
-        el.scrollTop = ratioBefore * nextScrollable;
+        el.scrollLeft = Math.max(0, target.fx * el.scrollWidth - target.localX);
+        el.scrollTop = Math.max(0, target.fy * el.scrollHeight - target.localY);
       });
     }
   }, [zoomLevel, measuredWidth, virtualizer]);
@@ -254,6 +317,7 @@ export const VirtualPdfViewport = forwardRef(function VirtualPdfViewport(
     });
   }, [isTouchDevice, onPageChange, onUserScrollActivity, virtualizer]);
 
+  // Ctrl/Cmd + Wheel zoom on desktop + Midpoint-Anchored 2-Finger Vector Pinch-Zoom on phones!
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
@@ -261,22 +325,151 @@ export const VirtualPdfViewport = forwardRef(function VirtualPdfViewport(
     const onWheel = (event: WheelEvent) => {
       if (!event.ctrlKey && !event.metaKey) return;
       event.preventDefault();
-      const delta = event.deltaY < 0 ? 0.1 : -0.1;
+      const rect = el.getBoundingClientRect();
+      const localX = event.clientX - rect.left;
+      const localY = event.clientY - rect.top;
+      pendingFocalRef.current = {
+        fx: (el.scrollLeft + localX) / Math.max(1, el.scrollWidth),
+        fy: (el.scrollTop + localY) / Math.max(1, el.scrollHeight),
+        localX,
+        localY,
+      };
+      const delta = event.deltaY < 0 ? 0.15 : -0.15;
       onZoomChange(
-        Math.min(3.0, Math.max(0.5, Number((zoomLevel + delta).toFixed(2)))),
+        Math.min(3.5, Math.max(0.5, Number((zoomLevel + delta).toFixed(2)))),
       );
     };
 
+    const touchDistance = (t0: Touch, t1: Touch) =>
+      Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+
+    const onTouchStart = (event: TouchEvent) => {
+      if (event.touches.length === 2) {
+        const t0 = event.touches[0];
+        const t1 = event.touches[1];
+        const rect = el.getBoundingClientRect();
+        const localMidX = (t0.clientX + t1.clientX) / 2 - rect.left;
+        const localMidY = (t0.clientY + t1.clientY) / 2 - rect.top;
+
+        pinchRef.current = {
+          startDist: Math.max(10, touchDistance(t0, t1)),
+          startZoom: zoomLevel,
+          liveScale: 1,
+          originX: el.scrollLeft + localMidX,
+          originY: el.scrollTop + localMidY,
+          localMidX,
+          localMidY,
+        };
+      }
+    };
+
+    const onTouchMove = (event: TouchEvent) => {
+      const pinch = pinchRef.current;
+      if (!pinch || event.touches.length !== 2) return;
+      event.preventDefault();
+
+      const dist = touchDistance(event.touches[0], event.touches[1]);
+      const ratio = dist / pinch.startDist;
+      const clampedZoom = Math.min(3.5, Math.max(0.5, pinch.startZoom * ratio));
+      const previewScale = clampedZoom / pinch.startZoom;
+      pinch.liveScale = previewScale;
+
+      if (contentWrapperRef.current) {
+        // Anchored strictly to the exact midpoint between your 2 fingers (never jumps off Page 40!)
+        contentWrapperRef.current.style.transformOrigin = `${pinch.originX}px ${pinch.originY}px`;
+        contentWrapperRef.current.style.transform = `scale(${previewScale.toFixed(3)})`;
+      }
+    };
+
+    const onTouchEnd = (event: TouchEvent) => {
+      const pinch = pinchRef.current;
+      if (!pinch || event.touches.length >= 2) return;
+      pinchRef.current = null;
+
+      if (contentWrapperRef.current) {
+        contentWrapperRef.current.style.transform = '';
+        contentWrapperRef.current.style.transformOrigin = '';
+      }
+
+      const nextZoom = Math.min(
+        3.5,
+        Math.max(0.5, Number((pinch.startZoom * pinch.liveScale).toFixed(2))),
+      );
+      if (Math.abs(nextZoom - pinch.startZoom) >= 0.06) {
+        pendingFocalRef.current = {
+          fx: pinch.originX / Math.max(1, el.scrollWidth),
+          fy: pinch.originY / Math.max(1, el.scrollHeight),
+          localX: pinch.localMidX,
+          localY: pinch.localMidY,
+        };
+        onZoomChange(nextZoom);
+      }
+    };
+
     el.addEventListener('wheel', onWheel, { passive: false });
-    return () => el.removeEventListener('wheel', onWheel);
+    el.addEventListener('touchstart', onTouchStart, { passive: true });
+    el.addEventListener('touchmove', onTouchMove, { passive: false });
+    el.addEventListener('touchend', onTouchEnd, { passive: true });
+    el.addEventListener('touchcancel', onTouchEnd, { passive: true });
+    return () => {
+      el.removeEventListener('wheel', onWheel);
+      el.removeEventListener('touchstart', onTouchStart);
+      el.removeEventListener('touchmove', onTouchMove);
+      el.removeEventListener('touchend', onTouchEnd);
+      el.removeEventListener('touchcancel', onTouchEnd);
+    };
   }, [onZoomChange, zoomLevel]);
+
+  // Mouse-only 1-button Drag-to-Pan (touch uses 100% native hardware-accelerated 1-finger momentum scroll!)
+  const handleMousePanDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!isPanningMode || event.pointerType !== 'mouse' || event.button !== 0) {
+      return;
+    }
+    const el = scrollContainerRef.current;
+    if (!el) return;
+
+    event.preventDefault();
+    try {
+      el.setPointerCapture(event.pointerId);
+    } catch {
+      // Safe fallback
+    }
+    setIsDraggingPan(true);
+    mousePanRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      startScrollLeft: el.scrollLeft,
+      startScrollTop: el.scrollTop,
+    };
+  };
+
+  const handleMousePanMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const pan = mousePanRef.current;
+    const el = scrollContainerRef.current;
+    if (!pan || !el || event.pointerId !== pan.pointerId) return;
+
+    el.scrollLeft = pan.startScrollLeft - (event.clientX - pan.startX);
+    el.scrollTop = pan.startScrollTop - (event.clientY - pan.startY);
+  };
+
+  const handleMousePanEnd = (event: React.PointerEvent<HTMLDivElement>) => {
+    const pan = mousePanRef.current;
+    if (!pan || event.pointerId !== pan.pointerId) return;
+    mousePanRef.current = null;
+    setIsDraggingPan(false);
+    try {
+      scrollContainerRef.current?.releasePointerCapture(event.pointerId);
+    } catch {
+      // Ignore
+    }
+  };
 
   useImperativeHandle(
     ref,
     () => ({
       scrollToPage: (pageNumber: number) => {
         const clamped = Math.max(1, Math.min(pdfDoc.numPages, pageNumber));
-        lastReportedPageRef.current = clamped;
         virtualizer.scrollToIndex(clamped - 1, { align: 'start' });
       },
       scrollToRatio: (ratio: number) => {
@@ -301,18 +494,27 @@ export const VirtualPdfViewport = forwardRef(function VirtualPdfViewport(
     <div
       ref={scrollContainerRef}
       onScroll={handleScroll}
+      onPointerDown={handleMousePanDown}
+      onPointerMove={handleMousePanMove}
+      onPointerUp={handleMousePanEnd}
+      onPointerCancel={handleMousePanEnd}
       onClick={(e) => {
         if (e.target === e.currentTarget) {
           onSelectAnnotation(null);
         }
       }}
       data-testid="virtual-pdf-viewport"
-      className="relative h-full w-full flex-1 select-none overflow-auto overscroll-contain"
+      className={cn(
+        'relative h-full w-full flex-1 select-none overflow-auto overscroll-contain touch-pan-x touch-pan-y',
+        isPanningMode && (isDraggingPan ? 'cursor-grabbing' : 'cursor-grab'),
+      )}
     >
       {viewportWidth !== null && (
         <div
-          className="relative mx-auto w-full pb-36 pt-4 sm:pt-6"
+          ref={contentWrapperRef}
+          className="relative pb-36 pt-4 sm:pt-6"
           style={{
+            width: `${contentWidth}px`,
             height: `${virtualizer.getTotalSize() + 148}px`,
           }}
         >
@@ -324,8 +526,9 @@ export const VirtualPdfViewport = forwardRef(function VirtualPdfViewport(
               <div
                 key={virtualRow.key}
                 data-index={virtualRow.index}
-                className="absolute left-0 top-0 flex w-full justify-center px-2 sm:px-6"
+                className="absolute left-0 top-0"
                 style={{
+                  width: `${contentWidth}px`,
                   height: `${virtualRow.size}px`,
                   transform: `translateY(${virtualRow.start + 16}px)`,
                   contain: 'layout style',
@@ -347,6 +550,7 @@ export const VirtualPdfViewport = forwardRef(function VirtualPdfViewport(
                   activeInkWidth={activeInkWidth}
                   selectedAnnotationId={selectedAnnotationId}
                   isTouchDevice={isTouchDevice}
+                  isPanningMode={isPanningMode}
                   onSelectAnnotation={onSelectAnnotation}
                   onChangeMarkupStyle={onChangeMarkupStyle}
                   onOpenNoteDrawer={onOpenNoteDrawer}

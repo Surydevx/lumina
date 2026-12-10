@@ -1,6 +1,11 @@
 import 'server-only';
 
-import { GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
+import {
+  DeleteObjectsCommand,
+  GetObjectCommand,
+  ListObjectsV2Command,
+  PutObjectCommand,
+} from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { getR2BucketName, getR2Client } from './client';
 
@@ -91,4 +96,52 @@ export async function createPresignedReadUrl(params: {
   return getSignedUrl(client, command, {
     expiresIn: params.expiresInSeconds ?? 900,
   });
+}
+
+/**
+ * Deletes all objects under a user-scoped document prefix (`${userId}/${documentId}/`)
+ * when a document is removed so storage quota is reclaimed cleanly.
+ */
+export async function deleteR2Prefix(prefix: string): Promise<number> {
+  if (!prefix || prefix.includes('..') || prefix.startsWith('/')) {
+    throw new Error('Invalid R2 deletion prefix.');
+  }
+
+  const client = getR2Client();
+  const bucket = getR2BucketName();
+  let deleted = 0;
+  let continuationToken: string | undefined;
+
+  do {
+    const listed = await client.send(
+      new ListObjectsV2Command({
+        Bucket: bucket,
+        Prefix: prefix,
+        ContinuationToken: continuationToken,
+      }),
+    );
+
+    const keys = (listed.Contents ?? [])
+      .map((obj) => obj.Key)
+      .filter((k): k is string => Boolean(k));
+
+    if (keys.length > 0) {
+      await client.send(
+        new DeleteObjectsCommand({
+          Bucket: bucket,
+          Delete: {
+            Objects: keys.map((Key) => ({ Key })),
+            Quiet: true,
+          },
+        }),
+      );
+      deleted += keys.length;
+    }
+
+    continuationToken = listed.IsTruncated
+      ? listed.NextContinuationToken
+      : undefined;
+  } while (continuationToken);
+
+  return deleted;
 }

@@ -1,6 +1,6 @@
 export type ThemeMode = 'dark' | 'light' | 'sepia';
 
-export type ReaderTool = 'select' | 'highlight' | 'area' | 'pen' | 'eraser' | 'image';
+export type ReaderTool = 'select' | 'pan' | 'highlight' | 'area' | 'pen' | 'eraser' | 'image';
 
 export type TextMarkupStyle = 'highlight' | 'underline' | 'strikethrough';
 

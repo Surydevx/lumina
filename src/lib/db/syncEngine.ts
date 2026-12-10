@@ -2,14 +2,15 @@ import type { RealtimeChannel } from '@supabase/supabase-js';
 import { getLuminaDb } from '@/lib/db/dexie';
 import { createSupabaseBrowserClient } from '@/lib/supabase/client';
 import { getAppMode } from '@/lib/supabase/config';
-import type {
-  AnnotationPayload,
-  AnnotationRecord,
-  AnnotationType,
-  DocumentRecord,
-  ReadingStateRecord,
-  SyncQueueItem,
-  ThemeMode,
+import {
+  LOCAL_DEMO_USER_ID,
+  type AnnotationPayload,
+  type AnnotationRecord,
+  type AnnotationType,
+  type DocumentRecord,
+  type ReadingStateRecord,
+  type SyncQueueItem,
+  type ThemeMode,
 } from '@/types/domain';
 
 // ============================================================================
@@ -65,6 +66,23 @@ export function resolveLastWriteWins<T extends { updatedAt: string }>(
   return { winner: 'local', record: local };
 }
 
+/**
+ * Migrates storage keys created locally before sign-in (`00000000-.../...`)
+ * to the authenticated user's real UUID prefix so Postgres rows & cloud objects
+ * always stay 100% in sync.
+ */
+export function rewriteKeyToUserId(
+  key: string | null,
+  userId: string,
+): string | null {
+  if (!key) return null;
+  const demoPrefix = `${LOCAL_DEMO_USER_ID}/`;
+  if (key.startsWith(demoPrefix)) {
+    return `${userId}/${key.slice(demoPrefix.length)}`;
+  }
+  return key;
+}
+
 export function toSupabaseDocumentRow(
   doc: DocumentRecord,
   userId: string,
@@ -76,8 +94,8 @@ export function toSupabaseDocumentRow(
     file_name: doc.fileName,
     file_size: doc.fileSize,
     page_count: doc.pageCount,
-    r2_key: doc.r2Key,
-    thumbnail_r2_key: doc.thumbnailR2Key,
+    r2_key: rewriteKeyToUserId(doc.r2Key, userId) ?? doc.r2Key,
+    thumbnail_r2_key: rewriteKeyToUserId(doc.thumbnailR2Key, userId),
     tags: doc.tags,
     created_at: doc.createdAt,
     updated_at: doc.updatedAt,
@@ -124,6 +142,14 @@ export function toSupabaseAnnotationRow(
   ann: AnnotationRecord,
   userId: string,
 ): Record<string, unknown> {
+  const normalizedPayload =
+    ann.payload.kind === 'image'
+      ? {
+          ...ann.payload,
+          r2Key: rewriteKeyToUserId(ann.payload.r2Key, userId),
+        }
+      : ann.payload;
+
   return {
     id: ann.id,
     document_id: ann.documentId,
@@ -133,7 +159,7 @@ export function toSupabaseAnnotationRow(
     color: ann.color,
     quote_text: ann.quoteText,
     note_markdown: ann.noteMarkdown,
-    payload: ann.payload,
+    payload: normalizedPayload,
     deleted_at: ann.deletedAt,
     created_at: ann.createdAt,
     updated_at: ann.updatedAt,
@@ -286,13 +312,13 @@ async function uploadQueuedBlobToR2(item: SyncQueueItem): Promise<boolean> {
     return false;
   }
 
-  const { url, key } = (await presignRes.json()) as {
+  const data = (await presignRes.json()) as {
     url?: string;
     key?: string;
   };
-  if (!url || !key) return false;
+  if (!data.url || !data.key) return false;
 
-  const putRes = await fetch(url, {
+  const putRes = await fetch(data.url, {
     method: 'PUT',
     headers: { 'Content-Type': blobRec.mimeType },
     body: blobRec.blob,
@@ -302,7 +328,33 @@ async function uploadQueuedBlobToR2(item: SyncQueueItem): Promise<boolean> {
     return false;
   }
 
-  await db.localBlobs.update(blobKey, { uploadedToR2: true, r2Key: key });
+  await db.localBlobs.update(blobKey, {
+    uploadedToR2: true,
+    r2Key: data.key,
+  });
+
+  if (blobRec.kind === 'pdf') {
+    await db.documents.update(blobRec.documentId, { r2Key: data.key });
+  } else if (blobRec.kind === 'thumbnail') {
+    await db.documents.update(blobRec.documentId, { thumbnailR2Key: data.key });
+  } else if (blobRec.kind === 'image') {
+    const docAnns = await db.annotations
+      .where('documentId')
+      .equals(blobRec.documentId)
+      .toArray();
+    for (const ann of docAnns) {
+      if (
+        ann.payload.kind === 'image' &&
+        ann.payload.localBlobKey === blobKey &&
+        ann.payload.r2Key !== data.key
+      ) {
+        await db.annotations.update(ann.id, {
+          payload: { ...ann.payload, r2Key: data.key },
+        });
+      }
+    }
+  }
+
   return true;
 }
 
@@ -350,11 +402,10 @@ export async function flushSyncQueueNow(): Promise<{
           ok = await uploadQueuedBlobToR2(item);
         } else if (item.entityType === 'document') {
           if (item.operation === 'delete') {
-            const { error } = await supabase
-              .from('documents')
-              .delete()
-              .eq('id', item.entityId);
-            ok = !error;
+            const delRes = await fetch(`/api/documents/${item.entityId}`, {
+              method: 'DELETE',
+            });
+            ok = delRes.ok || delRes.status === 404;
           } else {
             const doc = await db.documents.get(item.entityId);
             if (!doc) {

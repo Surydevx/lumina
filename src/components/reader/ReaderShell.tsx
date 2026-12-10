@@ -35,6 +35,7 @@ import {
 } from '@/lib/db/syncEngine';
 import { useIsTouchDevice } from '@/lib/hooks/useIsTouchDevice';
 import { ingestStudyImage } from '@/lib/pdf/imagePipeline';
+import { clearDocumentRenderCache } from '@/lib/pdf/pageRenderCache';
 import {
   createPdfLoadingTask,
   resolvePdfOutline,
@@ -101,6 +102,7 @@ export function ReaderShell({
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [toolbarTucked, setToolbarTucked] = useState(false);
+  const [spacePanning, setSpacePanning] = useState(false);
 
   const {
     activeTool,
@@ -216,6 +218,7 @@ export function ReaderShell({
     let cancelled = false;
     let loadingTask: PDFDocumentLoadingTask | null = null;
     let loadedDoc: PDFDocumentProxy | null = null;
+    let activeBlobUrl: string | null = null;
 
     setActiveDocumentId(docId);
     setStatus('loading');
@@ -252,17 +255,18 @@ export function ReaderShell({
           setSelectedAnnotationId(targetAnnotationId);
         }
 
-        // Prefer local IndexedDB PDF cache; otherwise stream via zero-trust R2 Range Requests
+        // Prefer zero-copy local IndexedDB Blob URL; otherwise stream via zero-trust R2 Range Requests
         let pdfSource:
-          | { type: 'bytes'; data: Uint8Array }
+          | { type: 'blobUrl'; url: string }
           | { type: 'url'; url: string }
           | null = null;
 
         if (record.localPdfBlobKey) {
           const blobRecord = await db.localBlobs.get(record.localPdfBlobKey);
+          if (cancelled) return;
           if (blobRecord) {
-            const buffer = await blobRecord.blob.arrayBuffer();
-            pdfSource = { type: 'bytes', data: new Uint8Array(buffer) };
+            activeBlobUrl = URL.createObjectURL(blobRecord.blob);
+            pdfSource = { type: 'blobUrl', url: activeBlobUrl };
           }
         }
 
@@ -272,6 +276,7 @@ export function ReaderShell({
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ documentId: docId }),
           });
+          if (cancelled) return;
           if (!presignRes.ok) {
             throw new Error(
               'Unable to authorize Cloudflare R2 PDF stream. Please sign in.',
@@ -299,7 +304,6 @@ export function ReaderShell({
 
         const firstPage = await loadedDoc.getPage(1);
         const firstViewport = firstPage.getViewport({ scale: 1 });
-        const extractedOutline = await resolvePdfOutline(loadedDoc);
 
         if (cancelled) {
           await loadedDoc.destroy();
@@ -316,9 +320,16 @@ export function ReaderShell({
           aspectRatio: nativeSize.width / Math.max(1, nativeSize.height),
         };
         setTotalPages(loadedDoc.numPages);
-        setOutline(extractedOutline);
+        setOutline([]);
         setPdfDoc(loadedDoc);
         setStatus('ready');
+
+        // Resolve PDF Table of Contents asynchronously in the background
+        void resolvePdfOutline(loadedDoc)
+          .then((extractedOutline) => {
+            if (!cancelled) setOutline(extractedOutline);
+          })
+          .catch(() => {});
       } catch (err) {
         if (!cancelled) {
           setStatus('error');
@@ -334,10 +345,17 @@ export function ReaderShell({
     return () => {
       cancelled = true;
       setPdfDoc(null);
+      clearDocumentRenderCache(docId);
+      const urlToRevoke = activeBlobUrl;
+      const revoke = () => {
+        if (urlToRevoke) URL.revokeObjectURL(urlToRevoke);
+      };
       if (loadedDoc) {
-        void loadedDoc.destroy();
+        void loadedDoc.destroy().finally(revoke);
       } else if (loadingTask) {
-        void loadingTask.destroy();
+        void loadingTask.destroy().finally(revoke);
+      } else {
+        revoke();
       }
     };
   }, [
@@ -544,7 +562,7 @@ export function ReaderShell({
 
   const handleZoomChange = useCallback(
     (nextZoom: number) => {
-      const clamped = Math.min(3.0, Math.max(0.5, Number(nextZoom.toFixed(2))));
+      const clamped = Math.min(3.5, Math.max(0.5, Number(nextZoom.toFixed(2))));
       setZoomLevel(clamped);
       scheduleReadingStatePersist({ zoom: clamped });
     },
@@ -596,6 +614,14 @@ export function ReaderShell({
       }
       if (event.altKey) return;
 
+      if (event.code === 'Space') {
+        event.preventDefault();
+        if (!event.repeat) {
+          setSpacePanning(true);
+        }
+        return;
+      }
+
       if (key === 'escape') {
         window.getSelection()?.removeAllRanges();
         setSelectedAnnotationId(null);
@@ -608,6 +634,8 @@ export function ReaderShell({
         }
       } else if (key === 'v') {
         setActiveTool('select');
+      } else if (key === 'm') {
+        setActiveTool('pan');
       } else if (key === 'h') {
         setActiveTool('highlight');
         setActiveMarkupStyle('highlight');
@@ -647,8 +675,24 @@ export function ReaderShell({
       }
     };
 
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.code === 'Space') {
+        setSpacePanning(false);
+      }
+    };
+
+    const onWindowBlur = () => {
+      setSpacePanning(false);
+    };
+
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onWindowBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onWindowBlur);
+    };
   }, [
     handleColorShortcutOrPick,
     handleTriggerImagePicker,
@@ -824,6 +868,7 @@ export function ReaderShell({
               selectedAnnotationId={selectedAnnotationId}
               initialPage={initialPage}
               isTouchDevice={isTouchDevice}
+              spacePanning={spacePanning}
               onSelectAnnotation={setSelectedAnnotationId}
               onOpenNoteDrawer={handleOpenNoteDrawerForAnnotation}
               onChangeMarkupStyle={setActiveMarkupStyle}

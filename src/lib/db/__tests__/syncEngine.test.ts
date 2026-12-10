@@ -3,6 +3,7 @@ import {
   coalesceSyncQueueItems,
   fromSupabaseAnnotationRow,
   resolveLastWriteWins,
+  rewriteKeyToUserId,
   toSupabaseAnnotationRow,
 } from '@/lib/db/syncEngine';
 import {
@@ -141,5 +142,22 @@ describe('Milestone 5 — Local-First Sync Queue Coalescing & LWW Conflict Resol
     const parsed = fromSupabaseAnnotationRow(dbRow);
 
     expect(parsed).toEqual(original);
+  });
+
+  it('rewrites local-demo storage keys cleanly to authenticated user UUID on cloud migration', () => {
+    const realUserId = '99999999-9999-4999-8999-999999999999';
+    const localKey = `${LOCAL_DEMO_USER_ID}/${LOCAL_DEMO_DOC_ID}/source.pdf`;
+
+    expect(rewriteKeyToUserId(localKey, realUserId)).toBe(
+      `${realUserId}/${LOCAL_DEMO_DOC_ID}/source.pdf`,
+    );
+    // Already-scoped keys stay untouched
+    expect(
+      rewriteKeyToUserId(
+        `${realUserId}/${LOCAL_DEMO_DOC_ID}/thumb.webp`,
+        realUserId,
+      ),
+    ).toBe(`${realUserId}/${LOCAL_DEMO_DOC_ID}/thumb.webp`);
+    expect(rewriteKeyToUserId(null, realUserId)).toBeNull();
   });
 });

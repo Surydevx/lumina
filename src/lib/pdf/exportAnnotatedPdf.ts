@@ -2,6 +2,7 @@ import {
   PDFArray,
   PDFDict,
   PDFDocument,
+  PDFHexString,
   PDFName,
   PDFString,
   StandardFonts,
@@ -345,6 +346,37 @@ export async function loadImmutableSourcePdfBytes(params: {
   throw new Error('Source PDF binary was not found in local cache.');
 }
 
+function decodePdfTextObj(obj: unknown): string | null {
+  if (obj instanceof PDFString || obj instanceof PDFHexString) {
+    return obj.decodeText();
+  }
+  return null;
+}
+
+function pruneLuminaEmbeddedFilesTree(node: PDFDict): void {
+  const namesArr = node.lookupMaybe(PDFName.of('Names'), PDFArray);
+  if (namesArr) {
+    for (let i = namesArr.size() - 2; i >= 0; i -= 2) {
+      const name = decodePdfTextObj(namesArr.lookup(i));
+      if (
+        name &&
+        (name === LUMINA_SIDECAR_FILENAME || name.startsWith('lumina-img-'))
+      ) {
+        namesArr.remove(i + 1);
+        namesArr.remove(i);
+      }
+    }
+  }
+
+  const kidsArr = node.lookupMaybe(PDFName.of('Kids'), PDFArray);
+  if (kidsArr) {
+    for (let i = 0; i < kidsArr.size(); i += 1) {
+      const kid = kidsArr.lookupMaybe(i, PDFDict);
+      if (kid) pruneLuminaEmbeddedFilesTree(kid);
+    }
+  }
+}
+
 /**
  * Strips ONLY Lumina-authored PDF `/Annots` (tagged `/T (Lumina)`) and any
  * appended Notes Summary pages so a re-uploaded Lumina PDF opens cleanly with
@@ -383,6 +415,16 @@ export async function stripLuminaAnnotationsFromPdf(
         annots.remove(i);
       }
     }
+  }
+
+  // Prune stale Lumina sidecar & image attachments so repeated round-trips never bloat PDF size
+  const catalogNames = pdfDoc.catalog.lookupMaybe(PDFName.of('Names'), PDFDict);
+  const embeddedFiles = catalogNames?.lookupMaybe(
+    PDFName.of('EmbeddedFiles'),
+    PDFDict,
+  );
+  if (embeddedFiles) {
+    pruneLuminaEmbeddedFilesTree(embeddedFiles);
   }
 
   return pdfDoc.save();
@@ -690,8 +732,8 @@ export async function exportAnnotatedPdfBytes(params: {
       annotations: exportedAnnotations,
     };
     const encodedManifest = new TextEncoder().encode(JSON.stringify(manifest));
-      const manifestBytes = new Uint8Array(encodedManifest.length);
-      manifestBytes.set(encodedManifest);
+    const manifestBytes = new Uint8Array(encodedManifest.length);
+    manifestBytes.set(encodedManifest);
 
     await pdfDoc.attach(manifestBytes, LUMINA_SIDECAR_FILENAME, {
       mimeType: 'application/json',

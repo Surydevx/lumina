@@ -60,25 +60,23 @@
   }
 }
 
-/* Smart OLED Dark Mode: GPU-cached layer applied STRICTLY to PDF <canvas> ONLY */
+/* Smart OLED Dark Mode: Applied STRICTLY to PDF <canvas> ONLY */
 .pdf-canvas-oled-dark {
   filter: invert(0.92) hue-rotate(180deg);
-  transform: translateZ(0);
-  will-change: transform;
 }
 
 .pdf-canvas-sepia {
   filter: sepia(0.28) brightness(0.96) contrast(0.98);
-  transform: translateZ(0);
-  will-change: transform;
 }
 
-/* Smooth PDF.js TextLayer selection (blend mode enabled ONLY while selecting to save 50% mobile GPU fill-rate) */
-.lumina-text-layer.textLayer {
+/* Smooth Mozilla-style PDF.js TextLayer selection:
+   Single opacity group (0.30) + SOLID opaque ::selection RGB eliminates ALL
+   double-stacked blotches over spaces, italics, and math spans while dragging! */
+div.lumina-text-layer.textLayer {
   position: absolute;
   inset: 0;
   z-index: 30;
-  opacity: 1;
+  opacity: 0.3;
   line-height: 1;
   overflow: hidden;
   cursor: text;
@@ -88,32 +86,23 @@
   text-size-adjust: none;
 }
 
-[data-reader-theme='dark'] .lumina-text-layer.textLayer.selecting {
-  mix-blend-mode: screen;
-}
-
-[data-reader-theme='light'] .lumina-text-layer.textLayer.selecting,
-[data-reader-theme='sepia'] .lumina-text-layer.textLayer.selecting {
-  mix-blend-mode: multiply;
-}
-
-.lumina-text-layer.textLayer span,
-.lumina-text-layer.textLayer br {
+div.lumina-text-layer.textLayer span,
+div.lumina-text-layer.textLayer br {
   color: transparent;
   cursor: text;
 }
 
-.lumina-text-layer.textLayer ::selection {
-  background: rgba(56, 189, 248, 0.28);
+div.lumina-text-layer.textLayer ::selection {
+  background: rgb(56, 189, 248);
   color: transparent !important;
 }
 
-.lumina-text-layer.textLayer br::selection {
+div.lumina-text-layer.textLayer br::selection {
   background: transparent !important;
   color: transparent !important;
 }
 
-.lumina-text-layer.textLayer .endOfContent {
+div.lumina-text-layer.textLayer .endOfContent {
   display: block;
   position: absolute;
   inset: 100% 0 0;
@@ -123,7 +112,7 @@
   user-select: none;
 }
 
-.lumina-text-layer.textLayer.selecting .endOfContent.active {
+div.lumina-text-layer.textLayer.selecting .endOfContent.active {
   top: 0;
 }
 

@@ -1,15 +1,11 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useLayoutEffect, useState } from 'react';
 
-/**
- * Detects touch / coarse-pointer devices (Android phones, iPhones, iPads)
- * safely after hydration so touch UI never auto-tucks or collides with OS popups.
- */
 export function useIsTouchDevice(): boolean {
   const [isTouch, setIsTouch] = useState(false);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const mq = window.matchMedia('(pointer: coarse)');
     const update = () => {
       setIsTouch(mq.matches || navigator.maxTouchPoints > 0);

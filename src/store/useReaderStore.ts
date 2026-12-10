@@ -65,7 +65,7 @@ export const useReaderStore = create<ReaderState>((set) => ({
   setCurrentPage: (page) => set({ currentPage: Math.max(1, page) }),
   setTotalPages: (total) => set({ totalPages: Math.max(0, total) }),
   setZoomLevel: (zoom) =>
-    set({ zoomLevel: Math.min(3.0, Math.max(0.5, Number(zoom.toFixed(2)))) }),
+    set({ zoomLevel: Math.min(3.5, Math.max(0.5, Number(zoom.toFixed(2)))) }),
   setThemeMode: (theme) => set({ themeMode: theme }),
   toggleLeftRail: (open) =>
     set((state) => ({ leftRailOpen: open ?? !state.leftRailOpen })),
